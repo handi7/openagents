@@ -2036,6 +2036,28 @@ export const messages = {
     desktopReturn: 'You are signed in. Return to OpenAgents to continue.',
   },
 
+  localAuth: {
+    title: 'Sign in to your workspace', signInTab: 'Sign in', signUpTab: 'Create account',
+    email: 'Email', displayName: 'Name (optional)', password: 'Password', confirmPassword: 'Confirm password',
+    currentPassword: 'Current password', newPassword: 'New password', passwordRequired: 'Enter your password.',
+    passwordTooShort: 'Password must be at least {min} characters.', passwordMismatch: 'Passwords do not match.',
+    passwordHint: 'Use at least {min} characters.', emailRequired: 'Enter a valid email address.',
+    forgot: 'Forgot password?', forgotTitle: 'Reset your password',
+    forgotBody: 'If an account exists for this address, we’ll send a reset link.',
+    resetNoEmail: 'Email is not configured. Ask the server administrator to reset your password.',
+    resetSent: 'If an account exists for {email}, a reset link has been sent.',
+    sendReset: 'Send reset link', backToSignIn: 'Back to sign in', invitedHint: 'Create your account to accept this invitation.',
+    signupClosedHint: 'Account creation is closed. Ask the server administrator for an invitation.',
+    submitSignIn: 'Sign in', submitSignUp: 'Create account', genericError: 'Something went wrong. Please try again.',
+    invalidCredentials: 'Invalid email or password.', throttled: 'Too many attempts. Try again later.',
+    accountExists: 'An account with this email already exists. Sign in instead.',
+    signupClosed: 'Sign-up is by invitation only.', resetInvalid: 'This reset link is invalid, expired, or already used.',
+    resetTitle: 'Choose a new password', resetMissingToken: 'This reset link is missing its token.',
+    resetSubmit: 'Set new password', changed: 'Password changed.', changeTitle: 'Change password',
+    changeHint: 'Update the password for this local account.', changeSubmit: 'Change password',
+    wrongCurrent: 'Current password is incorrect.',
+  },
+
   notFound: {
     title: 'Workspace not found.',
   },

@@ -17,6 +17,7 @@ import {
 import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { goToCentralLogin } from '@/lib/auth-redirects';
 import { useT } from '@/lib/i18n';
+import { ChangePasswordCard } from '@/components/auth/change-password-card';
 
 const AVATAR_SIZE = 256;
 
@@ -50,7 +51,7 @@ type Part = 'avatar' | 'name';
 
 export default function ProfileSettingsPage() {
   const t = useT();
-  const { user, idToken, loading: authLoading, signIn } = useOpenAgentsAuth();
+  const { user, idToken, loading: authLoading, signIn, authMode } = useOpenAgentsAuth();
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [profile, setProfile] = useState<AccountProfile | null>(null);
@@ -214,6 +215,7 @@ export default function ProfileSettingsPage() {
       <SettingsCard title={t('profile.emailTitle')} description={t('profile.emailHint')}>
         <Input aria-label={t('profile.emailTitle')} value={profile.email} readOnly disabled className="max-w-sm" />
       </SettingsCard>
+      {authMode === 'local' && idToken && <ChangePasswordCard idToken={idToken} />}
       {idToken && <PublicProfileCard key={profile.email} idToken={idToken} displayName={profile.displayName ?? ''} />}
     </div>
   );

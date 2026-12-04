@@ -299,6 +299,47 @@ describe("testLLMConnection Codex wire API", () => {
 })
 
 describe("testLLMConnection routing", () => {
+  it("strips OpenCode's provider prefix from the direct gateway smoke-test model", async () => {
+    script = [ok(CHAT_OK("deepseek-4-flash"))]
+    const result = await testLLMConnection(
+      {
+        LLM_API_KEY: "sk-relay",
+        LLM_BASE_URL: "https://relay.example.com/v1",
+        OPENCODE_MODEL: "9router/deepseek-4-flash",
+      },
+      "opencode",
+    )
+    expect(result.success).toBe(true)
+    expect(calls[0].url).toBe("https://relay.example.com/v1/chat/completions")
+    expect(JSON.parse(calls[0].body).model).toBe("deepseek-4-flash")
+  })
+
+  it("preserves nested upstream slashes when stripping OpenCode's provider prefix", async () => {
+    script = [ok(CHAT_OK("anthropic/claude-sonnet-5"))]
+    await testLLMConnection(
+      {
+        LLM_API_KEY: "sk-relay",
+        LLM_BASE_URL: "https://relay.example.com/v1",
+        OPENCODE_MODEL: "9router/anthropic/claude-sonnet-5",
+      },
+      "opencode",
+    )
+    expect(JSON.parse(calls[0].body).model).toBe("anthropic/claude-sonnet-5")
+  })
+
+  it("does not strip provider prefixes for other agents", async () => {
+    script = [ok(CHAT_OK("openrouter/anthropic/model"))]
+    await testLLMConnection(
+      {
+        LLM_API_KEY: "sk-relay",
+        LLM_BASE_URL: "https://relay.example.com/v1",
+        LLM_MODEL: "openrouter/anthropic/model",
+      },
+      "openworker",
+    )
+    expect(JSON.parse(calls[0].body).model).toBe("openrouter/anthropic/model")
+  })
+
   // The form shows the registry's default base URL but an untouched field
   // never lands in its values, so the probe got none — and a MiMo key was
   // sent to api.openai.com and came back 401 "Incorrect API key provided".

@@ -2,6 +2,7 @@
 
 import { SelfHostedEntry } from '@/components/self-hosted-entry';
 import { desktopHost, hintTabTitle } from '@/lib/desktop-host';
+import { isLocalAuthMode } from '@/lib/auth-config';
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
@@ -586,6 +587,11 @@ function SignInGate({ signIn }: { signIn: () => Promise<void> }) {
   );
 }
 
+function LocalSignInRedirect() {
+  useEffect(() => { window.location.replace('/login'); }, []);
+  return <FullscreenSpinner />;
+}
+
 // ---------------------------------------------------------------------------
 // Page Root
 // ---------------------------------------------------------------------------
@@ -599,6 +605,12 @@ export default function HomePage() {
   // self-hosted token entry on the workspace
   // domain before the effect runs.
   if (oa.loading) return <FullscreenSpinner />;
+
+  // Local-auth self-hosts use the workspace membership home behind their own login.
+  if (oa.authMode === 'local') {
+    if (!oa.user || !oa.idToken) return <LocalSignInRedirect />;
+    return <MembershipHome idToken={oa.idToken} userEmail={oa.user.email} onSignOut={oa.signOut} />;
+  }
 
   // On the OpenAgents-hosted app, `/` is the enforced-login Membership Home.
   if (oa.isOpenAgentsDomain) {

@@ -385,6 +385,16 @@ class WorkspaceCollaborator(Base):
 # Human identity & workspace membership (enforced-login, v1.0)
 # ---------------------------------------------------------------------------
 
+class LocalCredential(Base):
+    """Password credential for a self-hosted local-auth User."""
+    __tablename__ = "local_credentials"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    password_hash = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    updated_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+
 class User(Base):
     """A human end-user identity, resolved from a verified login-provider ID
     token (Google via Firebase, or Sign in with Apple).

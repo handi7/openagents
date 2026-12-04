@@ -178,10 +178,11 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const [saved, setSaved] = useState<{ slug: string; token: string } | null>(null);
   const [cookieResolved, setCookieResolved] = useState(false);
   const [rejected, setRejected] = useState(false);
-  const { user, idToken, loading: authLoading, isOpenAgentsDomain, signIn } = useOpenAgentsAuth();
+  const { user, idToken, loading: authLoading, isOpenAgentsDomain, authMode, signIn } = useOpenAgentsAuth();
+  const loginRequired = isOpenAgentsDomain || authMode === 'local';
 
-  // Saved tokens are scoped to this workspace and never replace hosted identity.
-  const token = urlToken || (!isOpenAgentsDomain && saved?.slug === workspaceId ? saved.token : null);
+  // Saved tokens are scoped to this workspace and never replace a signed-in identity.
+  const token = urlToken || (!loginRequired && saved?.slug === workspaceId ? saved.token : null);
   useEffect(() => {
     if (urlToken?.trim()) setWorkspaceCookie(workspaceId, urlToken);
     setSaved(readWorkspaceCookie(workspaceId));
@@ -216,19 +217,19 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   }, [workspaceId, token, idToken]);
 
   useEffect(() => {
-    if (!authLoading && isOpenAgentsDomain && (!user || !idToken)) redirectToLogin();
-  }, [authLoading, isOpenAgentsDomain, user, idToken]);
+    if (!authLoading && loginRequired && (!user || !idToken)) redirectToLogin();
+  }, [authLoading, loginRequired, user, idToken]);
 
   // Wait for the person's identity before ever configuring a token-only client.
-  if (authLoading || (!isOpenAgentsDomain && !cookieResolved) || (isOpenAgentsDomain && (!user || !idToken))) return <WorkspaceLoadingSplash />;
+  if (authLoading || (!loginRequired && !cookieResolved) || (loginRequired && (!user || !idToken))) return <WorkspaceLoadingSplash />;
 
-  if (rejected && !isOpenAgentsDomain) return <WorkspaceAccessGate error="expired" onOpened={handleOpened} />;
+  if (rejected && !loginRequired) return <WorkspaceAccessGate error="expired" onOpened={handleOpened} />;
 
   // Has workspace token in URL — use it directly
   if (token) {
     return (
       <WorkspaceProvider workspaceId={workspaceId} token={token} bearerToken={idToken || undefined}>
-        {!isOpenAgentsDomain && <RejectedTokenWatcher onRejected={handleRejected} />}
+        {!loginRequired && <RejectedTokenWatcher onRejected={handleRejected} />}
         <IdentityGate>
           <LayoutProvider>
             <Wrapper />
@@ -239,7 +240,7 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   }
 
   // No token — check if user is logged in via OpenAgents
-  if (isOpenAgentsDomain) {
+  if (loginRequired) {
     if (authLoading) {
       return <WorkspaceLoadingSplash />;
     }

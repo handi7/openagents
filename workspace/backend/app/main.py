@@ -25,7 +25,7 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
 from app.routers import jam_setup, public_profiles
-from app.routers import guest_links, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
+from app.routers import guest_links, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, local_auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -445,6 +445,11 @@ async def _timer_loop():
 async def lifespan(app: FastAPI):
     logger.info("LIFESPAN: starting")
 
+    # Local auth needs a stable signing key for issued workspace sessions. A
+    # self-hosted volume persists it across restarts; configured keys always win.
+    from app.services.local_auth import ensure_session_secret
+    ensure_session_secret()
+
     # Align the threadpool with the DB pool. Synchronous handlers and explicitly
     # offloaded DB phases share this limiter. The per-worker connection pool holds
     # pool_size+max_overflow connections (40+8, see app/database.py). If the
@@ -821,6 +826,8 @@ app.include_router(thread_access.router)
 app.include_router(agent_profile.router)
 app.include_router(briefs.router)
 app.include_router(auth.router)
+app.include_router(local_auth.router)
+app.include_router(local_auth.local_router)
 app.include_router(browser.router)
 app.include_router(cloud_agents.router)
 app.include_router(hosted_agents.router)

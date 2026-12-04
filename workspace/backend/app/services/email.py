@@ -107,6 +107,19 @@ def send_setup_email(to_email: str, workspace_name: str, link: str) -> bool:
     )
 
 
+def send_password_reset_email(to_email: str, link: str, ttl_minutes: int = 60) -> bool:
+    """Send a one-time local-account password-reset link."""
+    url = html.escape(link)
+    body = f"""\
+<div style="font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:520px;margin:0 auto;padding:32px 24px;color:#18181b">
+  <h2 style="margin:0 0 16px;font-size:20px">Reset your OpenAgents password</h2>
+  <p style="margin:0 0 24px;font-size:14px;line-height:1.6">Use this one-time link to choose a new password. It expires in {int(ttl_minutes)} minutes.</p>
+  <a href="{url}" style="display:inline-block;background:#18181b;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 20px;border-radius:8px">Reset password</a>
+  <p style="margin:24px 0 0;font-size:12px;color:#71717a;line-height:1.6">If you did not request this, you can ignore this email.</p>
+</div>"""
+    return send_email(to_email, "Reset your OpenAgents password", body)
+
+
 def send_onboarding_reminder(to_email: str, workspace_name: str, link: str, stage: str) -> bool:
     """Nudge the owner of a fresh workspace that has no connected computer yet.
 

@@ -60,6 +60,12 @@ class Config:
         os.environ.get("WORKSPACE_SESSION_MAX_AGE_DAYS", "90")
     )
 
+    # Self-hosted local email/password accounts. Empty LOCAL_AUTH_ENABLED means
+    # auto-enable only when no hosted Firebase project is configured.
+    LOCAL_AUTH_ENABLED: str = os.environ.get("LOCAL_AUTH_ENABLED", "")
+    LOCAL_SIGNUP: str = os.environ.get("LOCAL_SIGNUP", "open")
+    DATA_DIR: str = os.environ.get("DATA_DIR", "/data")
+
     # Sign in with Apple. Native ("Sign in with Apple" on the iOS app) issues an
     # identity token whose `aud` is the app's bundle id; web/services flows use
     # the Services ID instead. Accept a comma-separated allowlist so both work.

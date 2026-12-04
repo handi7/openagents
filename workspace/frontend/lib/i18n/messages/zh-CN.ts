@@ -2008,6 +2008,27 @@ export const messages: Messages = {
     desktopReturn: '你已登录，请返回 OpenAgents 继续使用。',
   },
 
+  localAuth: {
+    title: '登录工作区', signInTab: '登录', signUpTab: '创建账户',
+    email: '邮箱', displayName: '姓名（可选）', password: '密码', confirmPassword: '确认密码',
+    currentPassword: '当前密码', newPassword: '新密码', passwordRequired: '请输入密码。',
+    passwordTooShort: '密码至少需要 {min} 个字符。', passwordMismatch: '两次输入的密码不一致。',
+    passwordHint: '请使用至少 {min} 个字符。', emailRequired: '请输入有效的邮箱地址。',
+    forgot: '忘记密码？', forgotTitle: '重置密码',
+    forgotBody: '如果该邮箱对应账户，我们会发送密码重置链接。',
+    resetNoEmail: '尚未配置邮件服务，请联系服务器管理员重置密码。',
+    resetSent: '如果 {email} 对应账户，重置链接已发送。',
+    sendReset: '发送重置链接', backToSignIn: '返回登录', invitedHint: '创建账户以接受此邀请。',
+    signupClosedHint: '账户注册已关闭，请向服务器管理员索取邀请。',
+    submitSignIn: '登录', submitSignUp: '创建账户', genericError: '发生错误，请重试。',
+    invalidCredentials: '邮箱或密码错误。', throttled: '尝试次数过多，请稍后重试。',
+    accountExists: '此邮箱已有账户，请直接登录。', signupClosed: '此服务器仅允许通过邀请注册。',
+    resetInvalid: '此重置链接无效、已过期或已使用。', resetTitle: '设置新密码',
+    resetMissingToken: '重置链接缺少令牌。', resetSubmit: '设置新密码', changed: '密码已更改。',
+    changeTitle: '更改密码', changeHint: '更新此本地账户的密码。', changeSubmit: '更改密码',
+    wrongCurrent: '当前密码不正确。',
+  },
+
   notFound: {
     title: '未找到该工作区。',
   },
