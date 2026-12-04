@@ -24,6 +24,9 @@ const { redactDiagnostic } = require('./adapters/health-status');
 const { installCommandFor } = require('./probe');
 const { deviceCredentialKey, decryptCredentials } = require('./credential-envelope');
 const { BrowserLogin, BROWSER_LOGIN_TYPES, loginMethods } = require('./browser-login');
+const {
+  PROVABLE_SIGN_INS, SIGN_IN_PROOF_TIMEOUT_MS, signInFingerprint, signInVerdict, proofIsCurrent, withSignInProof, needsSignInProof,
+} = require('./sign-in-proof');
 
 /** Types whose endpoint is one device-wide config file of their own. None
  *  left: OpenClaw gives each keyed agent a private store (adapters/openclaw.js)
@@ -49,6 +52,65 @@ const RUNTIME_DETECT_TIMEOUT_MS = 90 * 1000;
 // as soon as detection sees the type installed or signed in.
 const SETUP_INCOMPLETE = new Set(['not_ready', 'not_logged_in', 'missing_api_key', 'not_installed', 'install_failed', 'install_incomplete']);
 const SETUP_INCOMPLETE_MAX_AGE_MS = 24 * 3600 * 1000;
+// Probe results only the user can fix: sign in again, replace the key, pick
+// another model or endpoint. Waiting does not change them either, and testing
+// them hourly re-reported one expired Claude sign-in or rejected key every hour
+// for as long as the agent sat unused (daily errors dashboard, 2026-12-01).
+// Swept daily like an unfinished setup; a reply the agent then gets through in
+// chat tests it again at once (see _noteAgentReplied).
+const NEEDS_USER_ACTION = new Set([
+  'session_expired', 'invalid_api_key', 'account_ineligible', 'bad_model',
+  'region_blocked', 'endpoint_incompatible', 'version_incompatible',
+]);
+// Any other failure (no network, a timeout, a provider outage or a plan limit)
+// can clear by itself, so it is tested again sooner, but the wait doubles with
+// each time it fails the same way: 1h, 2h, 4h … up to a day. The steps are
+// approximate: the sweep runs hourly, and a result just short of its limit
+// waits for the next sweep.
+const PROBE_BACKOFF_MAX_MS = 24 * 3600 * 1000;
+// A reply in chat re-tests a failing agent no sooner than this after its last
+// test, and once per failure: see _noteAgentReplied.
+const REPLY_REPROBE_MIN_AGE_MS = 10 * 60 * 1000;
+
+/** Whether a stored probe result is a failure (not a pass, nor unconfirmed). */
+function probeFailed(p) {
+  return !!p && p.ok === false && p.code !== 'static_only';
+}
+
+/**
+ * Carry a failure's start over to the next result that fails the same way:
+ * `since` is when this failure began and `failures` how many tests in a row
+ * have found it. Anything reading the roster counts one broken agent once
+ * instead of once per test, and the sweep's backoff reads `failures`.
+ */
+function withFailureStreak(result, prev) {
+  const { since, failures, replyRetested, ...rest } = result; // eslint-disable-line no-unused-vars
+  if (!probeFailed(result)) return rest;
+  const at = result.at || new Date().toISOString();
+  if (probeFailed(prev) && prev.code === result.code) {
+    return {
+      ...rest,
+      since: prev.since || prev.at || at,
+      failures: (Number(prev.failures) || 1) + 1,
+      // A reply already re-tested this failure and the test still found it.
+      ...(prev.replyRetested ? { replyRetested: true } : {}),
+    };
+  }
+  return { ...rest, since: at, failures: 1 };
+}
+
+/**
+ * How old the last result may grow before the sweep tests the agent again.
+ */
+function probeMaxAge(last, maxAgeMs) {
+  if (!last) return maxAgeMs;
+  if (SETUP_INCOMPLETE.has(last.code) || NEEDS_USER_ACTION.has(last.code)) {
+    return Math.max(maxAgeMs, SETUP_INCOMPLETE_MAX_AGE_MS);
+  }
+  if (!probeFailed(last)) return maxAgeMs;
+  const failures = Math.max(1, Math.min(Number(last.failures) || 1, 16));
+  return Math.max(maxAgeMs, Math.min(PROBE_BACKOFF_MAX_MS, maxAgeMs * 2 ** (failures - 1)));
+}
 // Probe results a runtime reinstall fixes: tested again as soon as one succeeds.
 const REPROBE_AFTER_REPAIR = new Set(['version_incompatible', 'install_incomplete']);
 
@@ -194,6 +256,8 @@ class Daemon {
     this._nodeClients = new Map();       // node_id -> WorkspaceClient, one per private connection
     this._runningCommands = new Set();   // node-command ids currently executing
     this._runtimes = [];                 // detected agent runtimes for the node view
+    this._signInProofs = new Map();      // type -> { fingerprint, verdict, at }: does the CLI's sign-in really work (sign-in-proof.js)
+    this._signInChecks = new Map();      // type -> in-flight proof
     this._runtimesInterval = null;
     this._probes = this._loadProbes();   // type → last smoke-test result (persisted)
     this._probeInterval = null;
@@ -203,7 +267,13 @@ class Daemon {
     this._cliModelsInFlight = new Set(); // sign-in keys whose CLI is being asked right now
     this._cliModelsStartupTimer = null;
     this._cliModelsInterval = null;
-    this._reloadInFlight = null;  // serialize config reloads and explicit restarts
+    // _reload and restartAgent run one at a time, in arrival order (see
+    // _exclusive). Each launch they make is recorded with a sequence number
+    // and the full config it ran on, so a restart can tell it was already
+    // served by a reload queued before it.
+    this._lifecycleTail = Promise.resolve();
+    this._lifecycleSeq = 0;
+    this._launchedAs = {};
     this._runtimeRepairs = new Map(); // agent type → in-flight reinstall of its supported version
   }
 
@@ -282,6 +352,7 @@ class Daemon {
       if (parsed.code === 'not_installed' && prev && prev.code === 'install_failed') {
         parsed = { ...prev, at: parsed.at || new Date().toISOString() };
       }
+      parsed = withFailureStreak(parsed, prev);
       parsed.agent = name;
       this._probes[name] = parsed;
       this._saveProbes();
@@ -339,7 +410,7 @@ class Daemon {
       const entry = this.registry && this.registry.getEntry(type);
       install = entry ? installCommandFor(entry) : null;
     } catch {}
-    this._probes[name] = {
+    this._probes[name] = withFailureStreak({
       type, agent: name, ok: false, method: 'install', code: 'install_failed',
       message: redactDiagnostic(error, 400),
       guidance: [
@@ -347,7 +418,7 @@ class Daemon {
         ...(install ? [`Or install manually: ${install}`] : []),
       ],
       at: new Date().toISOString(),
-    };
+    }, this._probes[name]);
     this._saveProbes();
   }
 
@@ -360,11 +431,37 @@ class Daemon {
     for (const a of this.config.getAgents()) {
       const last = this._probes[a.name];
       const age = last && last.at ? Date.now() - Date.parse(last.at) : Infinity;
-      const limit = last && SETUP_INCOMPLETE.has(last.code) ? Math.max(maxAgeMs, SETUP_INCOMPLETE_MAX_AGE_MS) : maxAgeMs;
-      if (age < limit) continue;
+      if (age < probeMaxAge(last, maxAgeMs)) continue;
       try { await this._probeAgent(a.name); } catch {}
     }
     this._nodeHeartbeat();
+  }
+
+  /**
+   * An agent just delivered a finished reply in chat, so whatever its last
+   * test found no longer holds. A failing result is tested again now rather
+   * than at the next daily or backed-off sweep, so the device card and the
+   * chat banner clear once the user has fixed the sign-in or the key.
+   */
+  _noteAgentReplied(name) {
+    const last = this._probes[name];
+    if (!probeFailed(last) || this._probeInFlight.has(name)) return;
+    // Once per failure: when a test that a reply set off still fails the same
+    // way, the test disagrees with chat (a different model or route), and
+    // re-testing after every reply would re-report it every few minutes. The
+    // sweep's schedule takes over until the failure changes.
+    if (last.replyRetested) return;
+    const age = last.at ? Date.now() - Date.parse(last.at) : Infinity;
+    if (age < REPLY_REPROBE_MIN_AGE_MS) return;
+    (async () => {
+      try { await this._probeAgent(name); } catch {}
+      const now = this._probes[name];
+      if (probeFailed(now) && now.code === last.code) {
+        now.replyRetested = true;
+        this._saveProbes();
+      }
+      this._nodeHeartbeat();
+    })();
   }
 
   // ── Models a signed-in agent's account is offered ──────────────────────
@@ -568,8 +665,12 @@ class Daemon {
   }
 
   _heartbeatRuntimes() {
-    return (this._runtimes || []).map((rt) => {
-      if (!rt) return rt;
+    return (this._runtimes || []).map((detected) => {
+      if (!detected) return detected;
+      // A credentials file is not a working sign-in: say what the check found.
+      const rt = PROVABLE_SIGN_INS.includes(detected.type)
+        ? withSignInProof(detected, this._signInProofs.get(detected.type), signInFingerprint(detected.type), this._signInChecks.has(detected.type))
+        : detected;
       // Whatever `agn login` can sign in, which is wider than _hasCliSignIn:
       // OpenCode signs in without the registry marking it a sign-in agent.
       const out = this._agnLoginFor(rt.type) ? { ...rt, loginCommand: agnLoginCommand(rt.type) } : rt;
@@ -752,18 +853,12 @@ class Daemon {
     return next;
   }
 
-  /** Where this device's agents work: sessions run there are theirs, not the owner's. */
-  _agentWorkdirs() {
-    let agents = [];
-    try { agents = this.config.getAgents() || []; } catch {}
-    return agents.map((a) => resolveAgentWorkdir(a.path) || defaultAgentWorkdir(a.name)).filter(Boolean);
-  }
-
   async _importOne(n, args, commandId) {
     const { runLocalSessions } = require('./local-sessions-worker');
     const type = String(args.type || '');
     const session = await runLocalSessions('readLocalSession', [type, String(args.id || '')]);
     if (!session) throw new Error('That session is no longer on this device');
+    if (!session.messages.length) throw new Error('There are no messages to import in this session');
     const agentName = String(args.agent || '').trim();
     const client = this._nodeClientFor(n);
     const BATCH = Daemon.IMPORT_BATCH;
@@ -771,7 +866,7 @@ class Daemon {
     // owner started; every call names it.
     const head = { command_id: commandId, title: session.title, cwd: session.cwd, truncated: session.truncated, total: session.total };
     const batches = [];
-    for (let i = 0; i < Math.max(session.messages.length, 1); i += BATCH) batches.push(session.messages.slice(i, i + BATCH));
+    for (let i = 0; i < session.messages.length; i += BATCH) batches.push(session.messages.slice(i, i + BATCH));
     const first = await client.importSession(n.node_id, n.token, { ...head, messages: batches[0], final: batches.length === 1 });
     const channel = first && first.channel;
     if (!channel) throw new Error('The workspace did not create a thread for the import');
@@ -1193,6 +1288,58 @@ class Daemon {
     this._runtimes = order.map((type) => found.get(type) || previous.get(type)).filter(Boolean);
     this._cliModelsAfterDetection(previous);
     this._probeNewlyReady(previous);
+    this._proveSignIns();
+  }
+
+  /**
+   * Whether `type`'s sign-in on this device really works: a tiny prompt on the
+   * CLI's own login (`agn probe <type> --sign-in`). 'valid', 'invalid' or
+   * 'unknown' (no network, rate limit: nothing said against it). Kept per
+   * credentials file, so it runs again only for a new sign-in or on a recheck.
+   */
+  async _proveSignIn(type, { retryUnknown = false } = {}) {
+    if (!PROVABLE_SIGN_INS.includes(type)) return 'unknown';
+    const known = this._signInProofs.get(type);
+    if (proofIsCurrent(known, signInFingerprint(type)) && !(retryUnknown && known.verdict === 'unknown')) return known.verdict;
+    if (this._signInChecks.has(type)) return this._signInChecks.get(type);
+    const check = (async () => {
+      let verdict = 'unknown';
+      try {
+        const r = await this._runAgn(['probe', type, '--sign-in', '--json'], { timeoutMs: SIGN_IN_PROOF_TIMEOUT_MS });
+        verdict = signInVerdict(parseProbeOutput(r.stdout));
+      } catch {}
+      // The file as the check left it: Claude Code rewrites its credentials
+      // while it tries to renew a dead sign-in, and a verdict filed under the
+      // file from before matched nothing, so the dead sign-in read signed in.
+      this._signInProofs.set(type, { fingerprint: signInFingerprint(type), verdict, at: Date.now() });
+      return verdict;
+    })().finally(() => this._signInChecks.delete(type));
+    this._signInChecks.set(type, check);
+    return check;
+  }
+
+  /**
+   * Check, in the background, each sign-in detection calls
+   * signed in that has no current proof. The workspace hears "checking" while
+   * it runs and "not signed in" if the sign-in turns out dead.
+   */
+  _proveSignIns() {
+    const due = (this._runtimes || []).filter((rt) => needsSignInProof(rt)
+      && !proofIsCurrent(this._signInProofs.get(rt.type), signInFingerprint(rt.type)))
+      .map((rt) => rt.type);
+    if (!due.length || this._provingSignIns) return;
+    this._provingSignIns = (async () => {
+      // All at once (two types at most), so each reads "checking" until it answers.
+      const checks = due.map((type) => {
+        const before = this._signInProofs.get(type);
+        return this._proveSignIn(type).catch(() => 'unknown').then((verdict) => {
+          if (!before || before.verdict !== verdict) this._log(`Sign-in check for ${type}: ${verdict}`);
+        });
+      });
+      this._nodeHeartbeat().catch(() => {});
+      await Promise.all(checks);
+      await this._nodeHeartbeat();
+    })().catch(() => {}).finally(() => { this._provingSignIns = null; });
   }
 
   /**
@@ -1397,14 +1544,34 @@ async _runNodeCommand(n, cmd) {
             const result = await this._runAgn(['runtimes', '--json', '--types', type], { timeoutMs: 30_000 });
             return result.code === 0 && JSON.parse(result.stdout).some(rt => rt.type === type && rt.signedIn === true);
           },
-          onDone: () => { this._refreshRuntimes().then(() => this._nodeHeartbeat()).catch(() => {}); },
+          // However a sign-in ends, report the type again at once: the page must
+          // not keep a "signed in" read from before the login touched its files.
+          onEnd: () => { this._refreshRuntimes().then(() => this._nodeHeartbeat()).catch(() => {}); },
+          // A new sign-in: whatever was proven about the old one no longer applies.
+          onDone: (type) => { this._signInProofs.delete(type); },
         });
         const owner = `${n.workspace_id}:${n.node_id}`;
         if (action === 'login_start') {
           const type = args.type;
           const binary = await this._prepareBrowserLogin(type);
           const method = typeof args.method === 'string' ? args.method : undefined;
-          data = this._browserLogins.start(owner, type, binary, getEnhancedEnv(), process.platform, method);
+          // Never run a CLI's login over a sign-in already in place: `codex
+          // login --device-auth` deletes ~/.codex/auth.json as it starts, so a
+          // device with an existing Codex login was signed out by the very
+          // sign-in meant to confirm it — and the page, shown "signed in" by the
+          // detection that ran just before, then created an agent with no login.
+          // Only for a type with one way to sign in (counted on every platform):
+          // OpenCode's ChatGPT and Copilot logins are separate accounts.
+          // "Signed in" on disk is checked for real first (sign-in-proof.js): a
+          // sign-in that can no longer be renewed is still a file, and both CLIs
+          // call it logged in. Only one proven dead gets the login.
+          if (loginMethods(type, 'linux').length <= 1 && await this._browserLogins.verify(type).catch(() => false)
+            && await this._proveSignIn(type, { retryUnknown: true }).catch(() => 'unknown') !== 'invalid') {
+            data = this._browserLogins.alreadySignedIn(owner, type, method);
+            this._refreshRuntimes().then(() => this._nodeHeartbeat()).catch(() => {});
+          } else {
+            data = this._browserLogins.start(owner, type, binary, getEnhancedEnv(), process.platform, method);
+          }
         } else if (action === 'login_input') {
           if (!cmd.args?.encryptedCredentials) throw new Error('Authorization codes must be encrypted for this device.');
           data = this._browserLogins.input(owner, args.sessionId, args.config?.code);
@@ -1455,10 +1622,11 @@ async _runNodeCommand(n, cmd) {
         const { runLocalSessions } = require('./local-sessions-worker');
         const sessions = await runLocalSessions('listLocalSessions', [args.type, {
           limit: Number(args.limit) || 200,
-          excludeCwds: this._agentWorkdirs(),
-          excludeIds: require('./session-imports').copiedIds(),
-        }]);
-        data = { type: args.type, sessions };
+        }], { timeoutMs: 40000 });
+        // What the list can't show and why (OpenCode 2.x sessions, for now).
+        // Never fails the listing.
+        const notices = await runLocalSessions('localSessionNotices', [args.type], { timeoutMs: 10000 }).catch(() => ({}));
+        data = { type: args.type, sessions, notices };
         ok = true;
         message = `Found ${sessions.length} session(s)`;
       } else if (action === 'import_local_session') {
@@ -1717,6 +1885,9 @@ async _runNodeCommand(n, cmd) {
    */
   async stopAgent(agentName) {
     this._stoppedAgents.add(agentName);
+    // Its launch record no longer describes a running agent (stopped, or
+    // removed from the config); a restart or reload records a new one.
+    delete this._launchedAs[agentName];
     // Mark state as stopped immediately
     if (this._processes[agentName]) {
       this._processes[agentName].state = 'stopped';
@@ -1792,11 +1963,29 @@ async _runNodeCommand(n, cmd) {
   /**
    * Restart a single agent by name.
    */
-  restartAgent(agentName) {
-    return this._queueConfigOperation(() => this._restartAgentUnsafe(agentName));
+  async restartAgent(agentName) {
+    const requestedAt = ++this._lifecycleSeq;
+    return this._exclusive(() => this._restartAgentUnsafe(agentName, requestedAt));
   }
 
-  async _restartAgentUnsafe(agentName) {
+  async _restartAgentUnsafe(agentName, requestedAt) {
+    // A reload or another restart that ran while this restart waited already
+    // relaunched the agent on the config it would launch now (`agn connect`
+    // and reconfigure both write daemon.yaml and restart, and the watch may
+    // get there first; two restarts can also queue up back to back).
+    // Restarting again would kill the run it has just picked up.
+    // The whole config is compared, not the reload's fingerprint: that one
+    // leaves out path and node_id, which a restart must still pick up.
+    const launched = this._launchedAs[agentName];
+    if (launched && launched.seq > requestedAt && this._isAgentRunning(agentName)) {
+      this.config.load();
+      const agent = this.config.getAgent(agentName);
+      if (agent && JSON.stringify(agent) === launched.config) {
+        this._log(`Restart ${agentName}: already relaunched on this config, skipping`);
+        return;
+      }
+    }
+
     // Set state to 'starting' immediately so UI never sees 'stopped' during restart
     if (this._processes[agentName]) {
       this._processes[agentName].state = 'starting';
@@ -1824,6 +2013,14 @@ async _runNodeCommand(n, cmd) {
     const agent = this.config.getAgent(agentName);
     if (agent) {
       this._launchAgent(agent);
+      this._noteLaunch(agent);
+      // The reload's record of this agent is now what it runs on. Left
+      // stale, the config-watch reload that follows the same write (`agn
+      // connect` saves the workspace AND sends restart:<name>) found it
+      // "changed" and restarted the agent again about a second after it came
+      // online — killing the first message it had already picked up.
+      if (this._cachedAgentNames) this._cachedAgentNames.add(agentName);
+      if (this._cachedAgentConfigs) this._cachedAgentConfigs[agentName] = this._agentConfigFingerprint(agent);
       this._writeStatus();
     }
   }
@@ -2233,7 +2430,7 @@ async _runNodeCommand(n, cmd) {
     if (!(await job)) return null;
 
     if (typeof adapter.forgetRuntime === 'function') adapter.forgetRuntime();
-    const next = adapter.preflight();
+    const next = await adapter.preflight();
     if (next && next.ok !== false) {
       this._log(`${name}: supported ${agentType} runtime installed`);
       this._reprobeAfterRepair(agentType);
@@ -2297,12 +2494,24 @@ async _runNodeCommand(n, cmd) {
     // precise reason ('runtime_missing') and DO NOT join the workspace — there is
     // no point spinning a join/poll loop that can never run the CLI. Adapters
     // that don't override preflight() always pass.
+    // Every await in the preflight below is a window in which the user can
+    // press Stop or Restart. Stop leaves nothing for stopAgent to stop yet,
+    // and Restart launches a second loop with a fresh `info`, so this start
+    // checks it is still the current one before going on — otherwise a
+    // stopped agent ran once anyway, and a restarted one ran twice.
+    const superseded = () => this._shuttingDown
+      || this._stoppedAgents.has(name)
+      || this._processes[name] !== info;
     try {
+      // Awaited: most adapters answer synchronously, but DeepSeek's check of a
+      // newer harness preview runs a child process and must not block the
+      // daemon that every other agent on the device shares.
       let pf =
-        typeof adapter.preflight === 'function' ? adapter.preflight() : null;
+        typeof adapter.preflight === 'function' ? await adapter.preflight() : null;
+      if (superseded()) return;
       if (pf && pf.ok === false && pf.repairable) {
         pf = (await this._repairRuntime(name, agentType, adapter, info, pf)) || pf;
-        if (this._shuttingDown || this._stoppedAgents.has(name)) return;
+        if (superseded()) return;
       }
       if (pf && pf.ok === false) {
         info.state = 'error';
@@ -2315,9 +2524,12 @@ async _runNodeCommand(n, cmd) {
     } catch (e) {
       this._log(`${name} preflight error (ignored, continuing): ${e.message}`, 'warn');
     }
+    // Again here, for a preflight that threw: the catch above continues.
+    if (superseded()) return;
 
     // Store adapter reference for stop and duplicate detection
     this._adapters[name] = adapter;
+    adapter.onReplyCompleted = () => this._noteAgentReplied(name);
 
     info.state = 'running';
     info.startedAt = new Date().toISOString();
@@ -2576,21 +2788,34 @@ async _runNodeCommand(n, cmd) {
     } catch {}
   }
 
-  _queueConfigOperation(operation) {
-    // `agn connect` sends restart while fs.watch is reconciling the preceding
-    // create. Both must finish in order: a reload holding the pre-connect
-    // config must not stop the newly connected adapter or relaunch it locally.
-    const previous = this._reloadInFlight || Promise.resolve();
-    const pending = previous.then(operation, operation);
-    const settled = pending.finally(() => {
-      if (this._reloadInFlight === settled) this._reloadInFlight = null;
-    });
-    this._reloadInFlight = settled;
-    return settled;
+  async _reload() {
+    // Serialize reloads. fs.watch, the 'reload' command, and SIGHUP can
+    // all fire concurrently. Without a mutex, two _reload() calls in flight
+    // may both observe the same stale `this._adapters[name]` entry between
+    // stopAgent() and _launchAgent(), leaving a ghost adapter running
+    // alongside the new one → duplicate bot replies per message.
+    // restartAgent shares the same queue: a reload that compared against the
+    // record before a restart updated it would restart the agent again.
+    return this._exclusive(() => this._reloadUnsafe());
   }
 
-  _reload() {
-    return this._queueConfigOperation(() => this._reloadUnsafe());
+  /** Run `fn` after every reload/restart queued before it has finished. */
+  _exclusive(fn) {
+    const run = this._lifecycleTail.then(fn, fn);
+    this._lifecycleTail = run.catch(() => {});
+    return run;
+  }
+
+  _noteLaunch(agent) {
+    this._launchedAs[agent.name] = { seq: ++this._lifecycleSeq, config: JSON.stringify(agent) };
+  }
+
+  /** Same test as `start:` uses: an adapter, or a process starting/running. */
+  _isAgentRunning(agentName) {
+    return !!((this._adapters && this._adapters[agentName])
+      || ['running', 'starting'].includes(
+        this._processes[agentName] && this._processes[agentName].state
+      ));
   }
 
   async _reloadUnsafe() {
@@ -2617,6 +2842,7 @@ async _runNodeCommand(n, cmd) {
       if (!oldNames.has(agent.name)) {
         await this._ensureAdapterCleared(agent.name);
         this._launchAgent(agent);
+        this._noteLaunch(agent);
         this._log(`Reload: started new agent '${agent.name}'`);
       } else if ((oldConfigs[agent.name] || '') !== newConfigs[agent.name]) {
         // Network or env config changed — restart agent
@@ -2624,6 +2850,7 @@ async _runNodeCommand(n, cmd) {
         this._stoppedAgents.delete(agent.name);
         await this._ensureAdapterCleared(agent.name);
         this._launchAgent(agent);
+        this._noteLaunch(agent);
         this._log(`Reload: restarted '${agent.name}' (config changed)`);
       }
     }
@@ -2785,4 +3012,4 @@ Daemon.IMPORT_BATCH = 50;
 // Tools whose imported sessions the same tool's agent continues (see _importLocalSession).
 Daemon.RESUMABLE_IMPORTS = new Set(['claude', 'codex', 'opencode']);
 
-module.exports = { Daemon, filesystemRoots, probeCrashSummary, parseProbeOutput };
+module.exports = { Daemon, filesystemRoots, probeCrashSummary, parseProbeOutput, withFailureStreak, probeMaxAge };

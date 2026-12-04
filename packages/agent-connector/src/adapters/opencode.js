@@ -5,12 +5,17 @@
  * `opencode run --format json` as a subprocess. OpenCode handles its own
  * model configuration, provider selection, and tool chain.
  *
- * Port of Python PR #316: sdk/src/openagents/adapters/opencode.py
+ * When an OpenCode 2.x CLI is on the machine (the OpenCode desktop app's, or
+ * npm `@opencode/cli`), messages run on it over the Agent Client Protocol
+ * instead — see opencode-acp.js and _opencodeV2() below.
+ *
+ * Port of Python PR #316: openagents-sdk/src/openagents/adapters/opencode.py
  */
 
 'use strict';
 
 const fs = require('fs');
+const { rememberWorkspaceSessions } = require('../session-origins');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
@@ -29,6 +34,8 @@ const { whichBinary, whereBinary, getEnhancedEnv } = require('../paths');
 const { isPostinstallStub, isPostinstallStubOutput } = require('../postinstall-stub');
 const EventEmitter = require('events');
 const { OpenCodeServer } = require('./opencode-server');
+const { OpenCodeAcpRunner } = require('./opencode-acp');
+const { findOpencodeV2Cli, opencodeRuntimePreference, RUNTIME_ENV } = require('../opencode-v2');
 
 // The launcher's own CLI, whose `mcp-server` command serves the workspace tools.
 const WORKSPACE_MCP_BIN = path.resolve(__dirname, '..', '..', 'bin', 'agent-connector.js');
@@ -89,6 +96,14 @@ const CUSTOM_PROVIDER_ID = 'openagents-gateway';
 // Resolved per call, so it follows HOME.
 const ownDbPath = () => path.join(os.homedir(), '.openagents', 'opencode', 'opencode.db');
 const SHARED_DB_MIGRATED_RE = /database is not empty and has no session table/i;
+// Any other failure of OpenCode's local SQLite session store. OpenCode's SQL
+// layer reports every failed statement as "Failed to execute statement" and
+// keeps the SQLite error (a lock timeout, a full disk, a read-only file) in
+// the error's cause (opencode-ai 1.17.11, effect/sql SqlError); its Drizzle
+// path says "Failed query: <sql>". Two agents of one user on one Mac failed
+// this way in the same minute, each read as "failed for an undetermined
+// reason" (daily errors dashboard, 2026-11-20).
+const DATABASE_ERROR_RE = /failed to execute statement|failed query: |\bsqlerror\b|sqlite_(busy|locked|ioerr|full|readonly|corrupt|cantopen|notadb)|database (is locked|disk image is malformed)|attempt to write a readonly database/i;
 
 // Lets OpenCode's subagents read and write outside the working directory, as
 // the main session already may. `opencode run --dangerously-skip-permissions`
@@ -132,6 +147,7 @@ const FAILURE_MESSAGES = {
   permission_denied: 'OpenCode could not get permission for a tool call. Check the agent’s explicit deny rules or file access settings; sending continue alone will not change them.',
   process_crashed: 'OpenCode exited unexpectedly. Open diagnostics or retry.',
   cwd_unavailable: "OpenCode's working directory is not accessible. Check the agent's configured path (or agent home) permissions.",
+  database_error: "OpenCode could not read or write its local session database. This is usually another OpenCode process on this device holding the database, a full disk, or a file it cannot write. Retry; if every message fails this way, close other OpenCode windows and check free disk space, or set OPENCODE_DB in this agent's configuration to the full path of a new file.",
   shared_db_migrated: "OpenCode could not open its session database: a newer OpenCode (2.x, or the OpenCode desktop app) on this device has converted it to a format the OpenCode CLI that OpenAgents runs cannot read, and running it on a database of its own did not help either. Reinstall OpenCode from the launcher, or set OPENCODE_DB in this agent's configuration to the full path of a new file, then retry.",
   malformed_tool_call: "The model sent back a tool call OpenCode could not read (it named no tool), so the run stopped. This comes from the model or the endpoint serving it, not from this agent's settings: retry, and if it keeps happening, switch this agent to another model or provider.",
   config_invalid: 'OpenCode would not start because one of its config files is invalid — the file and what is wrong with it are below. OpenCode reads it on every run, so every message fails until it is fixed: correct or remove that entry, then retry.',
@@ -209,9 +225,11 @@ class OpenCodeAdapter extends BaseAdapter {
    * @param {object} opts - BaseAdapter opts plus:
    * @param {Set} [opts.disabledModules]
    * @param {string} [opts.workingDir]
-   * @param {{session_id: string}} [opts.seedSession] - The OpenCode chat this
-   *   agent was created from (`agn join`). Each channel's first turn carries a
-   *   transcript of it, so the agent starts with what was said there.
+   * @param {{session_id: string, transcript_file?: string}} [opts.seedSession] -
+   *   The OpenCode chat this agent was created from (`agn join`). Each
+   *   channel's first turn carries a transcript of it, so the agent starts with
+   *   what was said there. `transcript_file`: the transcript, kept as text when
+   *   the chat was in OpenCode 2.x.
    */
   constructor(opts) {
     super(opts);
@@ -307,11 +325,22 @@ class OpenCodeAdapter extends BaseAdapter {
    * For a channel's first turn: the conversation this agent was created from,
    * read with `opencode export` (never written to), or ''. Not a fork: OpenCode
    * forks of a session that ran tools are refused by Anthropic models, whose
-   * thinking blocks are bound to the original conversation. A seed that can
-   * no longer be read turns seeding off.
+   * thinking blocks are bound to the original conversation. A chat in OpenCode
+   * 2.x (the desktop app) can't be read by the 1.x CLI this runs, so `agn join`
+   * kept it as text (`transcript_file`). A seed that can no longer be read
+   * turns seeding off.
+   *
+   * The OpenCode 2.x path (opencode-acp.js) passes its own session store and
+   * CLI: `known` (channels that already have a session), `binary`,
+   * `exportArgs` (2.x moved `export <id>` to `session export <id>`) and `env`.
    */
-  _seedTranscript(msgChannel) {
-    if (Object.prototype.hasOwnProperty.call(this._channelSessions, msgChannel)) return '';
+  _seedTranscript(msgChannel, {
+    known = this._channelSessions,
+    binary = this._opencodeBinary,
+    exportArgs = (id) => ['export', id],
+    env = null,
+  } = {}) {
+    if (Object.prototype.hasOwnProperty.call(known, msgChannel)) return '';
     // A channel that is an imported local OpenCode session (src/session-imports.js)
     // starts from that session the same way, once.
     this._adoptedImports = this._adoptedImports || new Set();
@@ -321,13 +350,18 @@ class OpenCodeAdapter extends BaseAdapter {
     const seed = imported || this._seedSession;
     if (!seed) return '';
     try {
-      const r = spawnSync(this._opencodeBinary, ['export', seed.session_id], {
-        env: this._spawnEnv(msgChannel), encoding: 'utf-8', timeout: 30000,
-        maxBuffer: 64 * 1024 * 1024, windowsHide: true,
-        shell: IS_WINDOWS && /\.cmd$/i.test(this._opencodeBinary || ''),
-      });
-      if (r.status !== 0 || !r.stdout) throw new Error((r.stderr || r.error || `exit ${r.status}`).toString().slice(0, 200));
-      const text = opencodeTranscript(JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))));
+      let text;
+      if (seed.transcript_file) {
+        text = fs.readFileSync(seed.transcript_file, 'utf-8').trim();
+      } else {
+        const r = spawnSync(binary, exportArgs(seed.session_id), {
+          env: env || this._spawnEnv(msgChannel), encoding: 'utf-8', timeout: 30000,
+          maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+          shell: IS_WINDOWS && /\.cmd$/i.test(binary || ''),
+        });
+        if (r.status !== 0 || !r.stdout) throw new Error((r.stderr || r.error || `exit ${r.status}`).toString().slice(0, 200));
+        text = opencodeTranscript(JSON.parse(r.stdout.slice(r.stdout.indexOf('{'))));
+      }
       if (!text) return '';
       return 'Before you joined this workspace, you were in this OpenCode conversation with the user. '
         + 'It is your own memory, quoted for reference; continue from it.\n\n<previous_conversation>\n'
@@ -533,6 +567,7 @@ class OpenCodeAdapter extends BaseAdapter {
         const data = JSON.parse(fs.readFileSync(this._sessionsFile, 'utf-8'));
         if (data && typeof data === 'object') {
           Object.assign(this._channelSessions, data);
+          rememberWorkspaceSessions('opencode', Object.values(data));
           this._log(`Loaded ${Object.keys(data).length} session(s)`);
         }
       }
@@ -543,6 +578,7 @@ class OpenCodeAdapter extends BaseAdapter {
 
   _saveSessions() {
     try {
+      rememberWorkspaceSessions('opencode', Object.values(this._channelSessions));
       fs.mkdirSync(path.dirname(this._sessionsFile), { recursive: true });
       fs.writeFileSync(this._sessionsFile, JSON.stringify(this._channelSessions));
     } catch {}
@@ -628,11 +664,62 @@ class OpenCodeAdapter extends BaseAdapter {
     return findOpencodeBinary();
   }
 
+  /** An OpenCode 2.x CLI on this machine. Isolated for testing. */
+  _findOpencodeV2Cli() {
+    return findOpencodeV2Cli(this.agentEnv || process.env);
+  }
+
+  /**
+   * The OpenCode 2.x CLI this agent's messages run on, as `{ bin, version }`,
+   * or null to run the 1.x CLI as before.
+   *
+   * A 2.x CLI (the OpenCode desktop app's, or npm `@opencode/cli`) runs
+   * the agent whenever there is one: it uses the models and keys the user set
+   * up in OpenCode itself, which the 1.x CLI cannot read. Only plain OpenCode:
+   * the CLIs built on this adapter (CodeArts, MiMo Code) are their own.
+   * OPENAGENTS_OPENCODE_RUNTIME=v1 in the agent's settings keeps it on 1.x.
+   * Looked up at most once a minute, so installing or removing the app
+   * takes effect without restarting the agent.
+   */
+  _opencodeV2() {
+    if (this._cliLabel() !== 'OpenCode') return null;
+    if (opencodeRuntimePreference(this.agentEnv || process.env) === 'v1') return null;
+    const now = Date.now();
+    if (this._v2Probe && now - this._v2Probe.at < VERSION_PROBE_TTL_MS) return this._v2Probe.cli;
+    const prev = this._v2Probe && this._v2Probe.cli;
+    let cli = null;
+    try { cli = this._findOpencodeV2Cli(); } catch (e) { this._log(`OpenCode 2.x lookup failed: ${e.message}`, 'warn'); }
+    this._v2Probe = { at: now, cli };
+    if ((cli && cli.bin) !== (prev && prev.bin)) {
+      this._log(cli
+        ? `Using OpenCode ${cli.version} over ACP: ${cli.bin}`
+        : `No OpenCode 2.x CLI found; using ${this._opencodeBinary || 'the OpenCode 1.x CLI'}`);
+    }
+    return cli;
+  }
+
+  _acpRunner() {
+    if (!this._acp) this._acp = new OpenCodeAcpRunner(this);
+    return this._acp;
+  }
+
   // ------------------------------------------------------------------
   // Message handler
   // ------------------------------------------------------------------
 
   async _handleMessage(msg) {
+    const v2 = this._opencodeV2();
+    if (v2) return this._acpRunner().handleMessage(msg, v2);
+    if (this._cliLabel() === 'OpenCode' && opencodeRuntimePreference(this.agentEnv || process.env) === 'v2') {
+      const channel = msg.sessionId || this.channelName;
+      this._log(`${RUNTIME_ENV}=v2 but no OpenCode 2.x CLI was found`, 'error');
+      await this._sendClassifiedError(channel, 'cli_not_found', `${RUNTIME_ENV}=v2 is set for this agent`, false, {
+        ...this._failureMessages(),
+        cli_not_found: 'This agent is set to run OpenCode 2.x, but no OpenCode 2.x CLI was found on this device. Install the OpenCode app (or `npm install -g @opencode/cli`), or clear OPENAGENTS_OPENCODE_RUNTIME in its settings, then retry.',
+      });
+      return undefined;
+    }
+
     let content = (msg.content || '').trim();
     const attachments = msg.attachments || [];
 
@@ -968,6 +1055,8 @@ class OpenCodeAdapter extends BaseAdapter {
   }
 
   async _stopProcess(proc) {
+    // An OpenCode 2.x turn is cancelled over ACP, then its process tree ended.
+    if (proc && proc.__opencodeV2) return this._acpRunner().stopProcess(proc);
     // A turn on the warm server keeps going until the server is told to stop it.
     if (proc && proc.__abortAttached) { try { await proc.__abortAttached(); } catch {} }
     if (!proc || proc.exitCode !== null) return;
@@ -1728,10 +1817,9 @@ class OpenCodeAdapter extends BaseAdapter {
    * Post a user-visible, de-identified, actionable error that is clearly NOT a
    * normal reply. Carries `error_category` in metadata so the UI can route it.
    */
-  async _sendClassifiedError(channel, category, detail, explained = false) {
+  async _sendClassifiedError(channel, category, detail, explained = false, messages = this._failureMessages()) {
     // A run the user stopped reads as "stopped mid-task"; it is not an error.
     if (this._isMuted(channel)) return;
-    const messages = this._failureMessages();
     const base = messages[category] || messages.unknown_error;
     // The instance redaction: this agent's own secrets by value (whatever their
     // format), then the credential shapes the static pass already took.
@@ -1819,7 +1907,24 @@ class OpenCodeAdapter extends BaseAdapter {
     return null;
   }
 
-  /** Pull { message, name, status } from one event, tolerant of nesting. */
+  /**
+   * The underlying error a wrapper carries, as one short line, or ''. OpenCode
+   * wraps a SQLite failure as "Failed to execute statement" and keeps the
+   * SQLite error here, so this is what the daemon log needs to say why.
+   * Goes to the diagnostic only, never into the category match.
+   */
+  static _causeText(cause) {
+    if (!cause) return '';
+    if (typeof cause === 'string') return cause.slice(0, 200);
+    if (typeof cause !== 'object') return '';
+    const parts = [cause._tag, cause.name, cause.code, cause.message]
+      .filter((v) => (typeof v === 'string' && v.trim()) || typeof v === 'number')
+      .map(String);
+    const nested = cause.cause && cause.cause !== cause ? OpenCodeAdapter._causeText(cause.cause) : '';
+    return [...new Set(parts), nested].filter(Boolean).join(' ').slice(0, 200);
+  }
+
+  /** Pull { message, name, status, cause } from one event, tolerant of nesting. */
   static _errorFromEvent(ev) {
     if (!ev || typeof ev !== 'object') return null;
     const type = String(ev.type || '').toLowerCase();
@@ -1843,15 +1948,20 @@ class OpenCodeAdapter extends BaseAdapter {
       const data = (c.data && typeof c.data === 'object') ? c.data : {};
       const message = pick(c.message, c.error, c.detail, c.reason, data.message);
       const name = pick(c.name, c.type);
+      // OpenCode's own APIError keeps the HTTP status in data.statusCode
+      // (opencode-ai 1.17.11, session/message-v2.ts); the others are the
+      // shapes other providers' errors take.
       const statusRaw = c.status != null ? c.status
         : (c.statusCode != null ? c.statusCode
           : (data.status != null ? data.status
-            : (typeof c.code === 'number' ? c.code : null)));
+            : (data.statusCode != null ? data.statusCode
+              : (typeof c.code === 'number' ? c.code : null))));
       if (message || name || statusRaw != null) {
         return {
           message: String(message || ''),
           name: String(name || ''),
           status: statusRaw != null ? String(statusRaw) : '',
+          cause: OpenCodeAdapter._causeText(c.cause || data.cause || c.reason),
         };
       }
     }
@@ -1871,7 +1981,8 @@ class OpenCodeAdapter extends BaseAdapter {
     const status = err && err.status ? String(err.status) : '';
     const msg = (err && err.message) || '';
     const name = (err && err.name) || '';
-    const diagnostic = [name, status, msg].filter(Boolean).join(' ')
+    const cause = (err && err.cause) || '';
+    const diagnostic = [name, status, msg, cause && `(cause: ${cause})`].filter(Boolean).join(' ')
       || (stderr || '')
       || `exit code ${code}${signal ? `, signal ${signal}` : ''}`;
     const hay = `${name} ${status} ${msg} ${stderr || ''}`.toLowerCase();
@@ -1888,6 +1999,11 @@ class OpenCodeAdapter extends BaseAdapter {
       // free text ("Unrecognized key: model", "got {…401…}") that would read
       // as a bad model or a rejected key.
       category = 'config_invalid';
+    } else if (!/^[1-5]\d\d$/.test(status) && DATABASE_ERROR_RE.test(hay)) {
+      // After the config check, and never for an error that carries an HTTP
+      // status: a provider's or a config file's text may name a database
+      // ("PostgreSQLError") without OpenCode's own store having failed.
+      category = 'database_error';
     } else if (has(/(?:unrecognized|unknown) (?:flag|option|argument)s?:?\s*['"`]?--?[a-z]/)) {
       // The CLI refused a flag this adapter always passes, so it is not a
       // build we support (one whose version string we could not read gets
@@ -2057,3 +2173,4 @@ OpenCodeAdapter._NO_SERVER = NO_SERVER;
 
 module.exports = OpenCodeAdapter;
 module.exports.findOpencodeBinary = findOpencodeBinary;
+module.exports.SHARED_DB_MIGRATED_RE = SHARED_DB_MIGRATED_RE;

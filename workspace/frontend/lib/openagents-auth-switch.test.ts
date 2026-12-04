@@ -9,6 +9,10 @@ const mocks = vi.hoisted(() => ({
   onIdTokenChange: vi.fn(), resolvedEmail: vi.fn(), load: vi.fn(), renew: vi.fn(), needsRenewal: vi.fn(),
   clearRefresher: vi.fn(),
 }));
+vi.mock('./auth-config', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./auth-config')>(),
+  fetchAuthConfig: () => Promise.resolve(null),
+}));
 vi.mock('./workspace-session', () => ({
   loadWorkspaceSession: mocks.load,
   clearWorkspaceSession: mocks.clear,
@@ -39,6 +43,7 @@ beforeEach(async () => {
   container = document.createElement('div'); document.body.append(container);
   root = createRoot(container);
   await act(async () => root.render(React.createElement(OpenAgentsAuthProvider, null, React.createElement(View))));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 });
 afterEach(async () => {
   await act(async () => root.unmount()); container.remove(); vi.unstubAllGlobals();
@@ -96,6 +101,7 @@ it('renews a stored session ahead of its expiry', async () => {
   mocks.renew.mockResolvedValue({ token: 'early-session', email: 'old@example.com', displayName: 'Old account', expiresAt: 9e9 });
   root = createRoot(container);
   await act(async () => root.render(React.createElement(OpenAgentsAuthProvider, null, React.createElement(View))));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(mocks.renew).toHaveBeenCalledOnce();
   expect(auth.idToken).toBe('early-session');
 });

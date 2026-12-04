@@ -13,6 +13,8 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    String,
+    CheckConstraint,
     BigInteger,
     Boolean,
     Column,
@@ -383,6 +385,16 @@ class WorkspaceCollaborator(Base):
 # Human identity & workspace membership (enforced-login, v1.0)
 # ---------------------------------------------------------------------------
 
+class LocalCredential(Base):
+    """Password credential for a self-hosted local-auth User."""
+    __tablename__ = "local_credentials"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    password_hash = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+    updated_at = Column(DateTime(timezone=True), default=_now, server_default=text("NOW()"))
+
+
 class User(Base):
     """A human end-user identity, resolved from a verified login-provider ID
     token (Google via Firebase, or Sign in with Apple).
@@ -420,6 +432,56 @@ class User(Base):
     __table_args__ = (
         UniqueConstraint("email", name="uq_users_email"),
     )
+
+
+class PublicProfile(Base):
+    __tablename__ = "public_profiles"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    handle = Column(String(28), nullable=False)
+    bio = Column(String(160), nullable=False, default="", server_default="")
+    is_public = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    claimed_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+    # Set when the one allowed handle change is used; the change window closes then.
+    handle_changed_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("handle", name="uq_public_profiles_handle"),
+        CheckConstraint("handle = lower(handle)", name="ck_public_profiles_handle_lowercase"),
+    )
+
+
+class ProfileLink(Base):
+    """An account's profile page at a random address (/u/~<public_id>), shown unless hidden.
+
+    Created the first time the page is needed. Once a handle is claimed the
+    random address redirects to /u/<handle>; hidden applies to both.
+    """
+    __tablename__ = "profile_links"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    public_id = Column(String(16), nullable=False)
+    hidden = Column(Boolean, nullable=False, default=False, server_default=text("FALSE"))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+
+    __table_args__ = (UniqueConstraint("public_id", name="uq_profile_links_public_id"),)
+
+
+class ProfileHandlePrompt(Base):
+    """An account that answered "Not now" to the choose-a-handle prompt."""
+    __tablename__ = "profile_handle_prompts"
+
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    dismissed_at = Column(DateTime(timezone=True), nullable=False, default=_now, server_default=text("NOW()"))
+
+
+class ProfileHandleHold(Base):
+    """A handle given up by a change, kept from other accounts until held_until."""
+    __tablename__ = "profile_handle_holds"
+
+    handle = Column(String(28), primary_key=True)
+    user_id = Column(UUID(as_uuid=False), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    held_until = Column(DateTime(timezone=True), nullable=False)
 
 
 class WorkspaceMembership(Base):

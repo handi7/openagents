@@ -6,6 +6,11 @@ import { workspaceApi } from './api';
 import {
   clearWorkspaceSession, loadWorkspaceSession, renewWorkspaceSession, sessionNeedsRenewal, type WorkspaceSession,
 } from './workspace-session';
+import {
+  fetchAuthConfig, isLocalAuthMode, needsAuthConfig, resolveAuthMode, setCurrentAuthMode,
+  type AuthConfig, type AuthMode,
+} from './auth-config';
+import { goToCentralLogin } from './auth-redirects';
 
 /** How often a page on a workspace session checks whether to renew it. */
 const SESSION_CHECK_MS = 60 * 60 * 1000;
@@ -21,6 +26,9 @@ interface OpenAgentsAuthContextValue {
   idToken: string | null;
   loading: boolean;
   isOpenAgentsDomain: boolean;
+  authMode: AuthMode;
+  loginRequired: boolean;
+  authConfig: AuthConfig | null;
   signIn: () => Promise<void>;
   signOut: () => Promise<void>;
   /** Sign in on a workspace session just issued by the sign-in callback. */
@@ -53,23 +61,52 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
   const [user, setUser] = useState<OpenAgentsUser | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [isOpenAgentsDomain, setIsOpenAgentsDomain] = useState(false);
+  const [authMode, setAuthMode] = useState<AuthMode>('none');
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   // The workspace session this page signed in on, if any (the Google-free
-  // path). Firebase renews its own tokens; this one is renewed below.
+  // path). Firebase and local auth both use renewable workspace sessions.
   const [session, setSession] = useState<WorkspaceSession | null>(null);
   const sessionRef = useRef<WorkspaceSession | null>(null);
   sessionRef.current = session;
 
   useEffect(() => {
     const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-    const isDomain = OPENAGENTS_HOSTNAMES.includes(hostname);
-    setIsOpenAgentsDomain(isDomain);
+    const desktop = !!desktopHost();
+    const firstParty = OPENAGENTS_HOSTNAMES.includes(hostname);
+    let cancelled = false;
+    let cleanup: (() => void) | undefined;
 
-    if (!isDomain) {
+    const start = (config: AuthConfig | null) => {
+      if (cancelled) return;
+      const mode = resolveAuthMode({ hostname, firstParty, desktop, config });
+      setCurrentAuthMode(mode);
+      setAuthConfig(config);
+      setAuthMode(mode);
+      if (mode === 'none') { setLoading(false); return; }
+      cleanup = mode === 'local' ? startLocal() : startHosted();
+    };
+
+    if (needsAuthConfig(hostname, desktop)) void fetchAuthConfig().then(start);
+    else start(null);
+
+    return () => { cancelled = true; cleanup?.(); };
+  }, []);
+
+  function startLocal(): () => void {
+    const stored = loadWorkspaceSession();
+    if (stored) {
+      setUser({ email: stored.email, displayName: stored.displayName || stored.email, photoURL: null });
+      setIdToken(stored.token);
+      setSession(stored);
       setLoading(false);
-      return;
+    } else {
+      setSession(null);
+      setLoading(false);
     }
+    return () => { /* shared workspace-session renewal effect owns the refresher */ };
+  }
 
+  function startHosted(): (() => void) | undefined {
     // A workspace-issued session (the Google-free path, see lib/workspace-session)
     // is authoritative on its own: restore it immediately, without waiting on
     // — or being overridden by — Firebase, which may be unreachable.
@@ -160,7 +197,7 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
       if (onVisible) document.removeEventListener('visibilitychange', onVisible);
       workspaceApi.setBearerRefresher(null);
     };
-  }, []);
+  }
 
   // In the desktop app the launcher owns the session and pushes renewals here;
   // the page never decides on its own that the account has ended.
@@ -220,6 +257,7 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
   const signIn = useCallback(async () => {
     const host = desktopHost();
     if (host) { host.signIn(); return; }
+    if (isLocalAuthMode()) { goToCentralLogin(); return; }
     const { signInWithGoogle, getIdToken, getFreshIdToken, getResolvedEmail } = await import('./firebase');
     const firebaseUser = await signInWithGoogle();
     const token = await getIdToken();
@@ -264,12 +302,17 @@ export function OpenAgentsAuthProvider({ children }: { children: React.ReactNode
     setIdToken(null);
     const host = desktopHost();
     if (host) { host.signOut(); return; }
+    if (isLocalAuthMode()) return;
     const { signOutUser } = await import('./firebase');
     await signOutUser();
   }, []);
 
   return (
-    <OpenAgentsAuthContext.Provider value={{ user, idToken, loading, isOpenAgentsDomain, signIn, signOut, adoptWorkspaceSession }}>
+    <OpenAgentsAuthContext.Provider value={{
+      user, idToken, loading,
+      isOpenAgentsDomain: authMode === 'hosted', authMode, loginRequired: authMode !== 'none', authConfig,
+      signIn, signOut, adoptWorkspaceSession,
+    }}>
       {children}
     </OpenAgentsAuthContext.Provider>
   );

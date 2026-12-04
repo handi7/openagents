@@ -1,8 +1,11 @@
 'use client';
 
+import { clearWorkspaceCookie, readWorkspaceCookie, setWorkspaceCookie } from '@/lib/workspace-cookie';
+import { WorkspaceAccessGate } from '@/components/workspace-access-gate';
+import { RejectedTokenWatcher } from '@/components/rejected-token-watcher';
 import { getApiBaseUrl } from '@/lib/api-base';
 
-import { use, Suspense, useEffect, useState } from 'react';
+import { use, Suspense, useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { WorkspaceProvider, useWorkspace } from '@/lib/workspace-context';
 import { LayoutProvider } from '@/components/layout/layout-context';
@@ -47,24 +50,6 @@ function WorkspaceLoadingSplash() {
       `}</style>
     </div>
   );
-}
-
-// Share the cookie across openagents.org subdomains, but fall back to a
-// host-only cookie anywhere else. A browser silently drops a cookie whose
-// Domain attribute it is not a member of, so hardcoding the attribute means no
-// cookie at all on a self-hosted deployment.
-function workspaceCookieDomain(hostname: string): string {
-  return hostname === 'openagents.org' || hostname.endsWith('.openagents.org')
-    ? ';domain=.openagents.org'
-    : '';
-}
-
-function setWorkspaceCookie(slug: string, token: string) {
-  const maxAge = 30 * 24 * 60 * 60;
-  const domain = workspaceCookieDomain(window.location.hostname);
-  const shared = `path=/;max-age=${maxAge};secure;samesite=lax${domain}`;
-  document.cookie = `oa_workspace=${encodeURIComponent(JSON.stringify({ slug, token }))};${shared}`;
-  document.cookie = `oa_has_workspace=1;${shared}`;
 }
 
 function IdentityGate({ children }: { children: React.ReactNode }) {
@@ -189,14 +174,37 @@ function BearerWorkspace({ workspaceId, idToken }: { workspaceId: string; idToke
 function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   const t = useT();
   const searchParams = useSearchParams();
-  const token = searchParams.get('token');
-  const { user, idToken, loading: authLoading, isOpenAgentsDomain, signIn } = useOpenAgentsAuth();
+  const urlToken = searchParams.get('token');
+  const [saved, setSaved] = useState<{ slug: string; token: string } | null>(null);
+  const [cookieResolved, setCookieResolved] = useState(false);
+  const [rejected, setRejected] = useState(false);
+  const { user, idToken, loading: authLoading, isOpenAgentsDomain, authMode, signIn } = useOpenAgentsAuth();
+  const loginRequired = isOpenAgentsDomain || authMode === 'local';
 
+  // Saved tokens are scoped to this workspace and never replace a signed-in identity.
+  const token = urlToken || (!loginRequired && saved?.slug === workspaceId ? saved.token : null);
   useEffect(() => {
-    if (token) {
-      setWorkspaceCookie(workspaceId, token);
-    }
+    if (urlToken?.trim()) setWorkspaceCookie(workspaceId, urlToken);
+    setSaved(readWorkspaceCookie(workspaceId));
+    setCookieResolved(true);
+    setRejected(false);
+  }, [workspaceId, urlToken]);
+
+  // Self-hosted: a revoked or expired token must not keep `/` redirecting
+  // here, so forget it and ask for a new one.
+  const handleRejected = useCallback(() => {
+    if (readWorkspaceCookie(workspaceId)?.token === token) clearWorkspaceCookie();
+    setSaved(null);
+    setRejected(true);
   }, [workspaceId, token]);
+
+  // The gate navigates to /{slug}; for this same workspace the route doesn't
+  // change, so pick up the newly saved token here.
+  const handleOpened = useCallback((slug: string) => {
+    if (slug !== workspaceId) return;
+    setSaved(readWorkspaceCookie(workspaceId));
+    setRejected(false);
+  }, [workspaceId]);
 
   // "Add this workspace to my account": a signed-in user who opened a shared
   // ?token= link is persisted as a member so it shows on their Membership Home.
@@ -209,16 +217,19 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   }, [workspaceId, token, idToken]);
 
   useEffect(() => {
-    if (!authLoading && isOpenAgentsDomain && (!user || !idToken)) redirectToLogin();
-  }, [authLoading, isOpenAgentsDomain, user, idToken]);
+    if (!authLoading && loginRequired && (!user || !idToken)) redirectToLogin();
+  }, [authLoading, loginRequired, user, idToken]);
 
   // Wait for the person's identity before ever configuring a token-only client.
-  if (authLoading || (isOpenAgentsDomain && (!user || !idToken))) return <WorkspaceLoadingSplash />;
+  if (authLoading || (!loginRequired && !cookieResolved) || (loginRequired && (!user || !idToken))) return <WorkspaceLoadingSplash />;
+
+  if (rejected && !loginRequired) return <WorkspaceAccessGate error="expired" onOpened={handleOpened} />;
 
   // Has workspace token in URL — use it directly
   if (token) {
     return (
       <WorkspaceProvider workspaceId={workspaceId} token={token} bearerToken={idToken || undefined}>
+        {!loginRequired && <RejectedTokenWatcher onRejected={handleRejected} />}
         <IdentityGate>
           <LayoutProvider>
             <Wrapper />
@@ -229,7 +240,7 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
   }
 
   // No token — check if user is logged in via OpenAgents
-  if (isOpenAgentsDomain) {
+  if (loginRequired) {
     if (authLoading) {
       return <WorkspaceLoadingSplash />;
     }
@@ -261,19 +272,7 @@ function WorkspaceContent({ workspaceId }: { workspaceId: string }) {
     );
   }
 
-  // Not on OpenAgents domain and no token — show token instructions
-  return (
-    <Empty className="min-h-screen rounded-none bg-background">
-      <EmptyHeader>
-        <EmptyTitle className="text-xl font-semibold text-destructive">{t('workspaceGate.missingToken')}</EmptyTitle>
-        <EmptyDescription>
-          {t('workspaceGate.missingTokenBefore')}{' '}
-          <code className="rounded-sm bg-muted px-1 py-0.5 font-mono text-xs text-foreground">?token=your_workspace_token</code>{' '}
-          {t('workspaceGate.missingTokenAfter')}
-        </EmptyDescription>
-      </EmptyHeader>
-    </Empty>
-  );
+  return <WorkspaceAccessGate onOpened={handleOpened} />;
 }
 
 export default function WorkspacePage({

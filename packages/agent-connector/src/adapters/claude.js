@@ -6,12 +6,13 @@
  * - Claude CLI subprocess (stream-json) for task execution
  * - MCP server for workspace tool access
  *
- * Direct port of Python: sdk/src/openagents/adapters/claude.py
+ * Direct port of Python: openagents-sdk/src/openagents/adapters/claude.py
  */
 
 'use strict';
 
 const fs = require('fs');
+const { rememberWorkspaceSessions } = require('../session-origins');
 const os = require('os');
 const path = require('path');
 const { execSync } = require('child_process');
@@ -26,10 +27,11 @@ const { buildClaudeSystemPrompt, buildClaudeSkillMd, buildPinnedSections, worksp
 const { pinnedFingerprint, sampleRecap } = require('./decision-log');
 const { defaultAgentWorkdir, whichBinary, whereBinary } = require('../paths');
 const { isPostinstallStub } = require('../postinstall-stub');
-const { claudeConfigDir, claudeProjectDir, snapshotTranscript } = require('../host-agent');
+const { claudeConfigDir, claudeProjectDir, findClaudeTranscript, stageTranscript } = require('../host-agent');
 const { pendingImport } = require('../session-imports');
 
 const IS_WINDOWS = process.platform === 'win32';
+const DAEMON_STOP_NOTICE = 'Task interrupted — daemon restarting. Send another message to continue.';
 
 
 // A guest of a shared thread (OpenAgents Jam) may make this agent read its
@@ -149,6 +151,7 @@ class ClaudeAdapter extends BaseAdapter {
         const data = JSON.parse(fs.readFileSync(this._sessionsFile, 'utf-8'));
         if (data && typeof data === 'object') {
           Object.assign(this._channelSessions, data);
+          rememberWorkspaceSessions('claude', Object.values(data));
           this._log(`Loaded ${Object.keys(data).length} session(s)`);
         }
       }
@@ -159,6 +162,7 @@ class ClaudeAdapter extends BaseAdapter {
 
   _saveSessions() {
     try {
+      rememberWorkspaceSessions('claude', Object.values(this._channelSessions));
       const dir = path.dirname(this._sessionsFile);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(this._sessionsFile, JSON.stringify(this._channelSessions));
@@ -242,13 +246,22 @@ class ClaudeAdapter extends BaseAdapter {
    * 5s to actually finish the cleanup before the parent exits.
    */
   stop() {
+    // One stop, one notice. The daemon stops an agent twice per restart (once
+    // directly, once more from its 1s checkStop poll), and _stopAllProcesses
+    // only forgets a channel after awaiting its kill, so a second pass posted
+    // "Task interrupted" again for the same run.
+    if (this.wasStopRequested()) return;
+    // Marked before the kill: the turn waiting on the process must read its
+    // SIGTERM as this stop, not as a failure ("No response generated (exit
+    // code 143)" on top of the notice below).
+    super.stop();
+    // The channels _stopAllProcesses below tells. A turn still preparing in
+    // another channel gets its notice from _bailOnStopDuringTurn, once.
+    this._daemonStopNotified = new Set(Object.keys(this._channelProcesses));
     for (const channel of Object.keys(this._persistentProcs)) {
       this._killPersistentProc(channel);
     }
-    this._stopAllProcesses(
-      'Task interrupted — daemon restarting. Send another message to continue.'
-    ).catch(() => {});
-    super.stop();
+    this._stopAllProcesses(DAEMON_STOP_NOTICE).catch(() => {});
   }
 
   async _stopProcess(proc) {
@@ -336,13 +349,33 @@ class ClaudeAdapter extends BaseAdapter {
    * stop handler kills whatever process is registered, but a turn still
    * working through its pre-CLI round trips has none yet — so without this
    * it goes on to spawn one and the agent resumes seconds after saying it
-   * stopped. Returns true when the caller should give up.
+   * stopped.
+   *
+   * Returns null to go on, synchronously: an `await` between this check and
+   * the spawn right after it would let a stop land unseen in between.
+   * Otherwise a promise the caller awaits before giving up.
    */
-  async _bailOnStopDuringTurn(msgChannel) {
-    if (!this._stoppedBeforeStart(msgChannel)) return false;
+  _bailOnStopDuringTurn(msgChannel) {
+    if (!this.wasStopRequested() && !this._stopRequestedDuringTurn(msgChannel)) return null;
+    return this._bailOnStop(msgChannel);
+  }
+
+  async _bailOnStop(msgChannel) {
+    // The agent itself was stopped (daemon restart or shutdown) while this
+    // turn was preparing. stop() runs once and found no process here to
+    // kill, so a CLI spawned now would outlive the agent that owns it.
+    if (this.wasStopRequested()) {
+      this._log(`Agent stopped while preparing ${msgChannel} — not starting the run`);
+      const notified = this._daemonStopNotified || (this._daemonStopNotified = new Set());
+      if (!notified.has(msgChannel)) {
+        notified.add(msgChannel);
+        try { await this.sendResponse(msgChannel, DAEMON_STOP_NOTICE); } catch {}
+      }
+      return;
+    }
+    this._stoppedBeforeStart(msgChannel);
     // Deduped: normally the stop handler already announced it.
     await this._finishUserStop(msgChannel);
-    return true;
   }
 
   /**
@@ -551,21 +584,25 @@ class ClaudeAdapter extends BaseAdapter {
     // owner's next request. The thread's recent messages come in the prompt.
     if (runMode === 'guest') skipResume = true;
     const sessionId = this._channelSessions[channelName];
-    let seeded = false;
+    let forkSourceId = null;
     if (sessionId && !skipResume) {
       cmd.push('--resume', sessionId);
     } else if (!skipResume && !Object.prototype.hasOwnProperty.call(this._channelSessions, channelName)) {
       const seed = this._importArgs(channelName) || this._seedArgs();
-      if (seed) { cmd.push(...seed); seeded = true; }
+      if (seed?.length) { cmd.push(...seed); forkSourceId = seed[1]; }
     }
 
-    // ── Skills mode: write SKILL.md, no MCP server ──
-    if (this.toolMode === 'skills') {
-      return { ...this._buildSkillsCmd(cmd, channelName), seeded };
-    }
+    const built = this.toolMode === 'skills' ? this._buildSkillsCmd(cmd, channelName) : this._buildMcpCmd(cmd, channelName);
+    return { ...built, seeded: !!forkSourceId, forkSourceId };
+  }
 
-    // ── MCP mode (default): spawn MCP server ──
-    return { ...this._buildMcpCmd(cmd, channelName), seeded };
+  _forkArgs(id, transcript) {
+    const configDir = claudeConfigDir(this.agentEnv || process.env);
+    const source = findClaudeTranscript(id, configDir, transcript);
+    if (!source) throw new Error('transcript is gone');
+    const destDir = claudeProjectDir(configDir, this.workingDir || defaultAgentWorkdir(this.agentName));
+    const staged = path.relative(path.dirname(source), destDir) ? stageTranscript(source, destDir) : id;
+    return ['--resume', staged, '--fork-session'];
   }
 
   /**
@@ -574,25 +611,21 @@ class ClaudeAdapter extends BaseAdapter {
    * Same as the seed below, but per channel: the session's transcript is
    * copied under this agent's working folder (Claude Code resumes only
    * sessions filed under its cwd) and forked, so the user's own file is never
-   * written to. A transcript that is gone leaves the channel to start fresh
-   * with the imported thread history.
+   * written to. An import that cannot be forked returns an empty argument
+   * list and continues with the imported thread history; null means no import.
    */
   _importArgs(channelName) {
     // Once per channel: a fork that fails to resume is retried fresh, not re-forked.
     this._adoptedImports = this._adoptedImports || new Set();
-    if (this._adoptedImports.has(channelName)) return null;
+    if (this._adoptedImports.has(channelName)) return [];
     const entry = pendingImport(this.workspaceId, this.agentName, channelName, 'claude');
-    if (!entry || !entry.file) return null;
+    if (!entry) return null;
     this._adoptedImports.add(channelName);
     try {
-      const workDir = this.workingDir || defaultAgentWorkdir(this.agentName);
-      const destDir = claudeProjectDir(claudeConfigDir(this.agentEnv || process.env), workDir);
-      if (path.resolve(path.dirname(entry.file)) !== path.resolve(destDir)) snapshotTranscript(entry.file, destDir);
-      else if (!fs.existsSync(entry.file)) throw new Error('transcript is gone');
-      return ['--resume', entry.session_id, '--fork-session'];
+      return this._forkArgs(entry.session_id, entry.file);
     } catch (e) {
       this._log(`Imported session ${entry.session_id} unavailable for ${channelName} (${e.message}); starting fresh`);
-      return null;
+      return []; // Use the imported thread history even if the agent also has a join seed.
     }
   }
 
@@ -608,14 +641,7 @@ class ClaudeAdapter extends BaseAdapter {
     const seed = this._seedSession;
     if (!seed) return null;
     try {
-      const workDir = this.workingDir || defaultAgentWorkdir(this.agentName);
-      const destDir = claudeProjectDir(claudeConfigDir(this.agentEnv || process.env), workDir);
-      if (path.resolve(path.dirname(seed.transcript)) !== path.resolve(destDir)) {
-        snapshotTranscript(seed.transcript, destDir);
-      } else if (!fs.existsSync(seed.transcript)) {
-        throw new Error('transcript is gone');
-      }
-      return ['--resume', seed.session_id, '--fork-session'];
+      return this._forkArgs(seed.session_id, seed.transcript);
     } catch (e) {
       this._log(`Seed conversation ${seed.session_id} unavailable (${e.message}); new channels start fresh`);
       this._seedSession = null;
@@ -941,7 +967,7 @@ class ClaudeAdapter extends BaseAdapter {
    * Spawn a persistent Claude process for a channel that accepts messages
    * via stdin (--input-format stream-json). Returns the persistent proc entry.
    */
-  _spawnPersistentProc(channel, cmd, cleanEnv) {
+  _spawnPersistentProc(channel, cmd, cleanEnv, forkSourceId) {
     // Remove -p and its argument from cmd — prompts go via stdin
     const filteredCmd = [];
     for (let i = 0; i < cmd.length; i++) {
@@ -1026,6 +1052,16 @@ class ClaudeAdapter extends BaseAdapter {
 
     const processEvent = async (event, matchingResult) => {
       const eventType = event.type;
+      // Some CLIs can echo the requested resume ID. It is the person's source,
+      // never a workspace fork to record, resume, or hide from the picker.
+      const sessionId = event.session_id === forkSourceId ? null : event.session_id;
+      // An interrupted run may report its ID only on init. Guest transcripts
+      // also belong in the workspace history used to filter the picker.
+      const isInit = eventType === 'system' && event.subtype === 'init';
+      if (sessionId && (isInit || eventType === 'result')) {
+        rememberWorkspaceSessions('claude', [sessionId]);
+        if (eventType === 'result') this._rememberSession(pp, sessionId);
+      }
 
       // The user stopped this process. What it wrote before dying is still
       // queued here, and posting any of it — a thinking block, a tool status,
@@ -1033,10 +1069,6 @@ class ClaudeAdapter extends BaseAdapter {
       // and makes the thread read as running again. Keep the session id so
       // the next message resumes the conversation; drop everything else.
       if (pp.userStopped) {
-        if (eventType === 'result' && event.session_id) {
-          this._rememberSession(pp, event.session_id);
-          this._saveSessions();
-        }
         if (eventType === 'result' && pp.messageResolve) {
           pp.messageResolve({ resultEvent: event });
           pp.messageResolve = null;
@@ -1093,8 +1125,6 @@ class ClaudeAdapter extends BaseAdapter {
         }
       } else if (eventType === 'result') {
         pp.awaitingToolResult = false;
-        const sessionId = event.session_id;
-        if (sessionId) this._rememberSession(pp, sessionId);
         if (event.is_error) {
           // Capture the error so _handleMessage can surface it to the user.
           // Without this, an auth/API failure (e.g. 401 invalid token) is only
@@ -1254,6 +1284,26 @@ class ClaudeAdapter extends BaseAdapter {
   }
 
   /**
+   * Whether a turn's text says nothing but its `result` error. Compared with
+   * whitespace folded, since the two copies need not be laid out the same.
+   * The text may carry the error plus Claude Code's own lead-in ("Failed to
+   * authenticate."), or be most of a longer error; a short answer that merely
+   * appears inside the error ("403") is still an answer.
+   */
+  static _isOnlyError(text, errorText) {
+    const squash = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+    const said = squash(text);
+    const error = squash(errorText);
+    if (!error) return false;
+    if (!said || said === error) return true;
+    if (said.includes(error)) {
+      const rest = said.split(error).join(' ').trim();
+      return /^(?:failed to authenticate\.?|api error:?|error:?)$/i.test(rest);
+    }
+    return error.includes(said) && said.length * 2 >= error.length;
+  }
+
+  /**
    * Turn a raw Claude `result` error into a user-facing message. Auth failures
    * (401 / invalid token) are the most common real-world cause and are otherwise
    * invisible — add a concrete hint about which env vars to check.
@@ -1290,7 +1340,11 @@ class ClaudeAdapter extends BaseAdapter {
    * and the fresh-spawn path so their behavior can never drift.
    */
   _composeFinalResponse(pp) {
-    if (this._mode === 'plan') {
+    // A turn that only failed has no plan to show: the newest file may be
+    // an earlier turn's, and appending it hid the error as an answer.
+    const failedOnly = pp.lastErrorText
+      && ClaudeAdapter._isOnlyError(pp.lastResponseText.join('\n'), pp.lastErrorText);
+    if (this._mode === 'plan' && !failedOnly) {
       try {
         const planDir = path.join(this.workingDir || defaultAgentWorkdir(this.agentName), '.claude', 'plans');
         if (fs.existsSync(planDir)) {
@@ -1347,14 +1401,22 @@ class ClaudeAdapter extends BaseAdapter {
     if (pp.lastErrorText && this._effectiveMode(msgChannel) === 'guest') {
       // A guest sees the thread, not this computer: the CLI's own error text
       // (account, model and request details) stays in the owner's log.
-      const answer = String(finalResponse || '').split(pp.lastErrorText).join('').trim();
+      const answer = ClaudeAdapter._isOnlyError(finalResponse, pp.lastErrorText)
+        ? ''
+        : String(finalResponse || '').split(pp.lastErrorText).join('').trim();
       if (answer) {
         try { await this.sendResponse(msgChannel, answer, { statusKind: 'error', model: pp.responseModel }); } catch {}
       }
       try { await this.sendError(msgChannel, GUEST_ERROR_TEXT); } catch {}
       return;
     }
-    if (finalResponse) {
+    // Claude Code also writes an API failure as the turn's only assistant
+    // text, so a run that said nothing else had a "response" that was the
+    // bare error: "Failed to authenticate. API Error: 403 insufficient
+    // balance" reached the channel as an answer, without the guidance below
+    // (daily errors dashboard, 2026-12-01).
+    const onlyError = ClaudeAdapter._isOnlyError(finalResponse, pp.lastErrorText);
+    if (finalResponse && !onlyError) {
       try { await this.sendResponse(msgChannel, finalResponse, { statusKind: pp.lastErrorText ? 'error' : 'completed', model: pp.responseModel }); } catch {}
     } else if (pp.lastErrorText) {
       try { await this.sendError(msgChannel, this._formatClaudeError(pp.lastErrorText)); } catch {}
@@ -1576,7 +1638,8 @@ class ClaudeAdapter extends BaseAdapter {
         } else {
           this._log(`Reusing persistent process for ${msgChannel}`);
         }
-        if (await this._bailOnStopDuringTurn(msgChannel)) return;
+        const bail = this._bailOnStopDuringTurn(msgChannel);
+        if (bail) { await bail; return; }
         this._resetIdleTimer(msgChannel);
         existingPP.msgChannel = msgChannel;
         const result = await this._sendToPersistentProc(existingPP, turnContent);
@@ -1584,6 +1647,9 @@ class ClaudeAdapter extends BaseAdapter {
           await this._finishUserStop(msgChannel);
           return;
         }
+        // Killed by the agent's own stop (daemon restart or shutdown): stop()
+        // has told the channel, and a replacement spawned now would outlive it.
+        if (!result.resultEvent && this.wasStopRequested()) return;
         if (result.resultEvent) {
           const finalResponse = this._composeFinalResponse(existingPP);
           if (this._isPromptTooLong(existingPP, finalResponse) && this._channelSessions[msgChannel]) {
@@ -1616,7 +1682,7 @@ class ClaudeAdapter extends BaseAdapter {
 
     let mcpConfigFile = null;
     let cmd;
-    let seeded = false;
+    let forkSourceId;
 
     const cleanEnv = ClaudeAdapter._buildChildEnv(this.agentEnv || process.env);
 
@@ -1655,15 +1721,16 @@ class ClaudeAdapter extends BaseAdapter {
         });
         cmd = built.cmd;
         mcpConfigFile = built.mcpConfigFile;
-        seeded = !!built.seeded;
+        forkSourceId = built.forkSourceId;
       } catch (e) {
         await this.sendError(msgChannel, e.message);
         return;
       }
 
       try {
-        if (await this._bailOnStopDuringTurn(msgChannel)) return;
-        const pp = this._spawnPersistentProc(msgChannel, cmd, cleanEnv);
+        const bail = this._bailOnStopDuringTurn(msgChannel);
+        if (bail) { await bail; return; }
+        const pp = this._spawnPersistentProc(msgChannel, cmd, cleanEnv, forkSourceId);
         // Remember the spawn-time configuration so the fast-path can detect
         // staleness on later messages — the pinned knowledge and the mode
         // (which fixes both the system prompt and the permission flags).
@@ -1674,7 +1741,7 @@ class ClaudeAdapter extends BaseAdapter {
         ]);
         pp.spawnMode = this._effectiveMode(msgChannel);
         pp.spawnModel = this.workspaceModel || null;
-        const resumed = attempt === 0 && (!!this._channelSessions[msgChannel] || seeded);
+        const resumed = attempt === 0 && (!!this._channelSessions[msgChannel] || !!forkSourceId);
         this._log(`Spawned persistent process for ${msgChannel} (attempt ${attempt + 1})`);
 
         let result = await this._sendToPersistentProc(pp, effectiveContent);
@@ -1696,6 +1763,11 @@ class ClaudeAdapter extends BaseAdapter {
           break;
         }
 
+        // Killed by the agent's own stop (daemon restart or shutdown): stop()
+        // posts the notice. Read as a failure, the exit posted "No response
+        // generated (exit code 143)" too, or was retried as a stale session.
+        if (result.exited && this.wasStopRequested()) break;
+
         if (result.exited) {
           this._log(`Process exited during first message (attempt ${attempt + 1})`);
           if (result.watchdog) {
@@ -1705,10 +1777,15 @@ class ClaudeAdapter extends BaseAdapter {
             try { await this.sendError(msgChannel, this._silenceNotice(result.stderrTail)); } catch {}
             break;
           }
-          if (attempt === 0 && this._channelSessions[msgChannel]) {
+          // A first fork has no saved channel session yet. Replay only if it
+          // exited before producing text or using a tool.
+          const forkStarted = forkSourceId && (pp.everPostedAnything || pp.hasToolUseSinceLastText);
+          if (resumed && !forkStarted) {
             this._log(`Stale session detected, retrying without resume`);
-            delete this._channelSessions[msgChannel];
-            this._saveSessions();
+            if (this._channelSessions[msgChannel]) {
+              delete this._channelSessions[msgChannel];
+              this._saveSessions();
+            }
             try {
               await this.sendStatus(
                 msgChannel,

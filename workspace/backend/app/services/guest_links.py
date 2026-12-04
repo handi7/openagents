@@ -103,6 +103,19 @@ def jam_host() -> str:
     return (app_config.config.JAM_HOST or "").strip().lower()
 
 
+def jam_landing() -> str:
+    """The page about Jam for people: JAM_LANDING_URL, else this server's web app."""
+    import app.config as app_config  # read at call time: settings can be reloaded
+    return (app_config.config.JAM_LANDING_URL or "").rstrip("/") or frontend_base()
+
+
+def setup_url(secret: str) -> str:
+    """The private one-hour setup link: https://<JAM_HOST>/setup/<secret> when the short host is
+    set (it forwards to the web app with the secret moved after the #), else the web app's own."""
+    host = jam_host()
+    return f"https://{host}/setup/{secret}" if host else f"{frontend_base()}/jam/setup#{secret}"
+
+
 def guest_url(token: str) -> str:
     """The link guests open: https://<JAM_HOST>/<token> when the short host is set."""
     host = jam_host()
@@ -243,8 +256,8 @@ def publish(db: Session, body, owner, *, setup_draft=None) -> dict:
     if access not in AGENT_ACCESS:
         raise LinkError(400, "guest_agent_access must be 'open', 'approval' or 'off'")
     access_mode = (getattr(body, "access", None) or "link").strip().lower()
-    if access_mode not in ("link", "invited"):
-        raise LinkError(400, "access must be 'link' or 'invited'")
+    if access_mode not in ACCESS_MODES:
+        raise LinkError(400, "access must be 'link', 'signed_in' or 'invited'")
     invited = normalize_emails(getattr(body, "invited_emails", None) or [])
     key_hash = _sha("share-publish:" + key)
 
@@ -374,6 +387,29 @@ def viewer_email(db: Session, authorization: Optional[str]) -> Optional[str]:
     from app.access import resolve_current_user
     user = resolve_current_user(db, authorization)
     return user.email.strip().lower() if user else None
+
+
+def account_name(db: Session, authorization: Optional[str]) -> Optional[str]:
+    """The signed-in account's display name (a guest posting as their account is named after it)."""
+    if not authorization:
+        return None
+    from app.access import resolve_current_user
+    user = resolve_current_user(db, authorization)
+    return (getattr(user, "display_name", None) or None) if user else None
+
+
+def account_guest(db: Session, link: ThreadGuestLink, session: Optional[str], authorization: Optional[str]):
+    """The viewer's guest: by session, or (invite-only / signed-in jams) by their account.
+    On those jams a name-only session guest doesn't count: posting needs the account."""
+    guest = guest_for_session(db, link, session)
+    account = (link.access or "link") in ACCOUNT_ACCESS
+    if guest is not None and account and guest.email is None:
+        guest = None
+    if guest is None and account:
+        email = viewer_email(db, authorization)
+        g = guest_for_user(db, link, email) if email else None
+        guest = g if g is not None and g.revoked_at is None else None
+    return guest
 
 
 def check_invited(db: Session, link: ThreadGuestLink, workspace: Workspace, authorization: Optional[str]) -> Optional[str]:
@@ -506,10 +542,13 @@ def guest_blocked_text(db: Session, workspace: Workspace, channel: Channel, memb
 
 def guest_for_user(db: Session, link: ThreadGuestLink, email: str, name: Optional[str] = None,
                    create: bool = False) -> Optional[ThreadGuest]:
-    """In an invite-only jam the account is the identity: one guest per email, on any device."""
+    """In an invite-only or signed-in jam the account is the identity: one guest per email, on any device."""
     guest = db.execute(select(ThreadGuest).where(ThreadGuest.link_id == link.id,
                                                  ThreadGuest.email == email)).scalar_one_or_none()
     if guest is None and create:
+        # A signed-in jam's link can be passed around like an open one: same cap on guests.
+        if db.query(ThreadGuest).filter(ThreadGuest.link_id == link.id).count() >= MAX_GUESTS_PER_LINK:
+            raise LinkError(429, "This link has reached its number of guests")
         guest = ThreadGuest(link_id=link.id, email=email, display_name=clean_name(name, 40) or email.split("@")[0],
                             session_hash=_sha(secrets.token_urlsafe(32)), last_seen_at=_now())
         db.add(guest)
@@ -519,11 +558,7 @@ def guest_for_user(db: Session, link: ThreadGuestLink, email: str, name: Optiona
 
 def describe(db: Session, token: str, session: Optional[str], authorization: Optional[str] = None) -> dict:
     link, workspace, channel = live_link(db, token, authorization)
-    guest = guest_for_session(db, link, session)
-    if guest is None and (link.access or "link") == "invited":
-        email = viewer_email(db, authorization)
-        g = guest_for_user(db, link, email) if email else None
-        guest = g if g is not None and g.revoked_at is None else None
+    guest = account_guest(db, link, session, authorization)
     # A conversation moved into someone's team workspace shouldn't tell guests
     # that workspace's name; the small Share workspace's own name is fine.
     is_share_ws = bool((workspace.settings or {}).get("openagents_share"))
@@ -549,10 +584,14 @@ def create_guest(db: Session, token: str, name: Optional[str], authorization: Op
     link, _workspace, _channel = live_link(db, token, authorization)
     if not link.can_post:
         raise LinkError(403, "This link is read-only")
-    if (link.access or "link") == "invited":
-        # The signed-in invitee: the same guest on every device; a session for this browser.
+    if (link.access or "link") in ACCOUNT_ACCESS:
+        # The signed-in account (an invitee, or anyone signed in): the same guest on every
+        # device; a session for this browser. A signed-in jam asks for the sign-in here,
+        # at the first post: reading never needed one.
         email = viewer_email(db, authorization)
-        guest = guest_for_user(db, link, email, name, create=True)
+        if not email:
+            raise LinkError(401, "Sign in to post in this jam.", data={"access": link.access})
+        guest = guest_for_user(db, link, email, name or account_name(db, authorization), create=True)
         if guest.revoked_at is not None:
             raise LinkError(403, "The owner removed you from this conversation. You can still read it.")
         if clean_name(name, 40):
@@ -731,8 +770,13 @@ def prepare_guest_post(db: Session, token: str, session: Optional[str], content:
     if not link.can_post:
         raise LinkError(403, "This link is read-only")
     guest = guest_for_session(db, link, session)
-    if guest is None and (link.access or "link") == "invited":
-        guest = guest_for_user(db, link, viewer_email(db, authorization), create=True)
+    if guest is not None and guest.email is None and (link.access or "link") in ACCOUNT_ACCESS:
+        guest = None   # a name-only guest from before the owner asked for sign-in
+    if guest is None and (link.access or "link") in ACCOUNT_ACCESS:
+        email = viewer_email(db, authorization)
+        if not email:
+            raise LinkError(401, "Sign in to post in this jam.", data={"access": link.access})
+        guest = guest_for_user(db, link, email, account_name(db, authorization), create=True)
         if guest.revoked_at is not None:
             raise LinkError(403, "The owner removed you from this conversation. You can still read it.")
     if guest is None:
@@ -1550,7 +1594,10 @@ def set_pinned(db: Session, workspace: Workspace, channel: Channel, kind: Option
 # Who can open the jam: anyone with the link, or invited emails only
 # ---------------------------------------------------------------------------
 
-ACCESS_MODES = ("link", "invited")
+ACCESS_MODES = ("link", "signed_in", "invited")
+# Access modes where a guest is a signed-in account (one guest per email, on any device):
+# invite-only, and "signed-in people", where anyone can read but posting needs a sign-in.
+ACCOUNT_ACCESS = ("signed_in", "invited")
 _EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_INVITES = 200
 
@@ -1564,7 +1611,7 @@ def _owned_link(db: Session, workspace_id: str, link_id: str) -> ThreadGuestLink
 
 def set_access(db: Session, workspace_id: str, link_id: str, access: str) -> ThreadGuestLink:
     if access not in ACCESS_MODES:
-        raise LinkError(400, "access must be 'link' or 'invited'")
+        raise LinkError(400, "access must be 'link', 'signed_in' or 'invited'")
     link = _owned_link(db, workspace_id, link_id)
     link.access = access
     db.commit()

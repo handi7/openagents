@@ -1045,6 +1045,22 @@ async function runConnectionTest(
       "KIMI_BASE_URL",
       "KIMI_MODEL",
     )
+    const configuredModel = pick(
+      "OPENAI_MODEL",
+      "CODEX_MODEL",
+      "LLM_MODEL",
+      "KIMI_MODEL",
+      "OPENCLAW_MODEL",
+      "OPENCODE_MODEL",
+    )
+    // OpenCode stores the provider in its model selector (`provider/model`),
+    // but this probe talks directly to the configured OpenAI-compatible base
+    // URL. The endpoint expects its upstream model ID, not OpenCode's provider
+    // namespace (e.g. send `model`, not `9router/model`). Preserve slashes
+    // inside the upstream ID, as with `openrouter/anthropic/model`.
+    const probeModel = agentType === "opencode" && configuredModel.includes("/")
+      ? configuredModel.slice(configuredModel.indexOf("/") + 1)
+      : configuredModel
     return await probeOpenAI({
       base:
         pick("OPENAI_BASE_URL", "LLM_BASE_URL", "KIMI_BASE_URL") ||
@@ -1055,14 +1071,7 @@ async function runConnectionTest(
       // an OpenRouter id of the same shape — stripping it would break
       // OpenRouter, keeping it would break mini. Its form falls through to the
       // endpoint's own list, which still proves the key and the endpoint.
-      model: pick(
-        "OPENAI_MODEL",
-        "CODEX_MODEL",
-        "LLM_MODEL",
-        "KIMI_MODEL",
-        "OPENCLAW_MODEL",
-        "OPENCODE_MODEL",
-      ),
+      model: probeModel,
       // Only reached when the endpoint publishes no list of its own — which is
       // true of the vendor APIs these defaults belong to, and false of every
       // relay and gateway (they answer /models, and that answer wins).

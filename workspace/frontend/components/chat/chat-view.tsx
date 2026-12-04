@@ -144,7 +144,10 @@ export function ChatView() {
   const failingProbes: FailingProbe[] = participants.flatMap((name) => {
     const entry = agentProbes.get(name);
     if (!entry || entry.probe.ok !== false || entry.probe.code === 'static_only') return [];
-    const dismissKey = JSON.stringify([workspaceKey, currentSessionId, entry.nodeId, name, entry.probe.at]);
+    // Keyed by when the failure began, not by the last test: the device tests
+    // a failing agent again on its own, and a banner closed for one expired
+    // sign-in came back with every test that found it still expired.
+    const dismissKey = JSON.stringify([workspaceKey, currentSessionId, entry.nodeId, name, entry.probe.since || entry.probe.at]);
     return dismissedProbes.has(dismissKey) ? [] : [{ name, entry, dismissKey }];
   });
   const yumi = agents.find((agent) => agent.builtin && agent.agentName === 'yumi');
@@ -202,13 +205,14 @@ export function ChatView() {
       {/* Messages */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         <ThreadLiveBrowser key={`live-browser:${currentSessionId}`} messages={browserMessages} />
-        {showYumiGuide && <YumiGuide showSetup={!agents.some((agent) => !agent.builtin)} canStartThread={hasConnectedAgent} />}
+        {showYumiGuide && <YumiGuide showSetup={!agents.some((agent) => !agent.builtin)} canStartThread={hasConnectedAgent}
+          onSetupChoice={canCompose ? (method, label) => { void handleSend(label, [], [], [], { metadata: { yumi_setup: method } }); } : undefined} />}
         {loading ? (
           <div className="flex flex-1 items-center justify-center">
             <Spinner className="size-6 text-muted-foreground" />
           </div>
         ) : displayMessages.length === 0 ? (
-          <ThreadEmpty dm={dm} agents={agents} hasConnectedAgent={hasConnectedAgent} onQuick={(text) => handleSend(text)} />
+          <ThreadEmpty dm={dm} agents={agents} hasConnectedAgent={hasConnectedAgent} onQuick={(text, metadata) => handleSend(text, [], [], [], metadata ? { metadata } : {})} />
         ) : (
           <ChatMessages
             messages={chatLogMessages}
@@ -240,8 +244,8 @@ export function ChatView() {
               appendMention(email);
               focusComposer();
             } : undefined}
-            onSuggestion={canCompose ? (text) => {
-              void handleSend(text);
+            onSuggestion={canCompose ? (text, metadata) => {
+              void handleSend(text, [], [], [], metadata ? { metadata } : {});
             } : undefined}
             className="flex-1 overflow-y-auto px-4 py-3 lg:px-8"
           />

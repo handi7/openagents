@@ -88,6 +88,11 @@ export interface NodeProbe {
   /** null: the sign-in could not be checked ahead of a real run (not a failure). */
   ok: boolean | null;
   at: string;
+  /** A failure only: when it began. Tests that keep finding the same failure
+   * keep this and move `at`. Absent from devices too old to report it. */
+  since?: string | null;
+  /** A failure only: how many tests in a row have found it. */
+  failures?: number | null;
   code?: string | null;
   method?: string | null;
   message?: string | null;
@@ -111,6 +116,10 @@ export interface NodeRuntime {
    * account signed in on the device" runs on. Null for a type with no
    * sign-in; absent from devices too old to report it. */
   signedIn?: boolean | null;
+  /** The device is checking, with a real request, that a sign-in found on
+   * disk still works (an expired one is still a file). Until it answers the
+   * sign-in is not trusted. Absent from devices too old to check. */
+  signInChecking?: boolean;
   /** How the type authenticates on the device: `subscription` is the CLI's
    * sign-in, but a type with a key as well reads `api_key`. */
   auth?: { mode: 'subscription' | 'api_key' | 'none'; keyMasked: string | null } | null;
@@ -223,6 +232,12 @@ export interface SkillStatusEntry {
   updated_at?: number;
   path?: string;
   error?: string;
+  /** Older launchers: only SKILL.md was fetched, bundled files missing. */
+  partial?: boolean;
+  /** Partial install of a skill that requires its bundled files: not usable. */
+  incomplete?: boolean;
+  /** Failed reinstall that left the previous install in place. */
+  kept_previous?: boolean;
 }
 
 export interface SkillCatalogEntry {

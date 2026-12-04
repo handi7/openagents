@@ -306,6 +306,11 @@ def test_instructions_name_this_servers_own_endpoints(client, monkeypatch):
     assert "/v1/share/publish" not in r.text
     assert "up --endpoint https://api.example.test" in r.text, "the launcher talks to this server"
     assert "{API}" not in r.text and "{APP}" not in r.text
+    # The agent keeps checking the draft and connects on its own once Create jam is clicked:
+    # people often never come back to say so.
+    assert "seq 1 108" in r.text and '"status":"published"' in r.text
+    assert "you don't need to come back here" in r.text
+    assert "come back here so I can connect" not in r.text
     assert "openagents.org" not in r.text.replace("@openagents-org/", ""), "self-hosters get their own URLs"
 
 
@@ -1006,7 +1011,7 @@ def test_invite_only_rooms_need_an_invited_sign_in(client, db, monkeypatch, no_p
     # Signed in, the account is the guest: no name prompt, same guest on any device.
     r = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "hi from maya"}, headers=maya)
     assert r.status_code == 200, r.text
-    assert r.json()["data"]["metadata"]["guest"]["name"] == "maya"
+    assert r.json()["data"]["metadata"]["guest"]["name"] == "Maya", "named after the account"
     again = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "second device"}, headers=maya)
     assert again.json()["data"]["metadata"]["guest"]["id"] == r.json()["data"]["metadata"]["guest"]["id"]
 
@@ -1028,6 +1033,41 @@ def test_invite_only_rooms_need_an_invited_sign_in(client, db, monkeypatch, no_p
     assert listed == {"access": "invited", "emails": ["eve@acme.test"]}
     assert client.post(url + "/invites" + q, json={"emails": ["x@acme.test"]},
                        headers={"X-Workspace-Token": token}).status_code == 403, "guests can't invite"
+
+
+def test_signed_in_jams_are_open_to_read_and_ask_for_a_sign_in_to_post(client, db, monkeypatch, no_push):
+    _people(db, monkeypatch, "maya", "alex")
+    data = _published(client, access="signed_in")
+    assert data["link"]["access"] == "signed_in"
+    token = _token(data)
+    # Anyone can read.
+    anon = client.get(f"/v1/guest-links/public/{token}")
+    assert anon.status_code == 200 and anon.json()["data"]["access"] == "signed_in"
+    assert client.get(f"/v1/guest-links/public/{token}/messages").status_code == 200
+    # Posting, joining with a name, or bringing an agent asks for a sign-in.
+    r = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "hi"})
+    assert r.status_code == 401 and r.json()["data"]["access"] == "signed_in"
+    j = client.post(f"/v1/guest-links/public/{token}/guests", json={"name": "Anon"})
+    assert j.status_code == 401 and j.json()["data"]["access"] == "signed_in"
+    assert client.post(f"/v1/guest-links/public/{token}/agents", json={"name": "x-bot", "type": "claude"}).status_code == 401
+    # Signed in, the account is the guest, named after the account, the same on any device.
+    maya = {"Authorization": "Bearer maya"}
+    r = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "hi from maya"}, headers=maya)
+    assert r.status_code == 200, r.text
+    first = r.json()["data"]["metadata"]["guest"]
+    again = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "again"}, headers=maya)
+    assert again.json()["data"]["metadata"]["guest"]["id"] == first["id"]
+    assert client.get(f"/v1/guest-links/public/{token}", headers=maya).json()["data"]["guest"]["id"] == first["id"]
+    # A name-only guest from before the owner asked for sign-in can't keep posting anonymously.
+    owner = {"X-Workspace-Token": data["token"]}
+    url = f"/v1/guest-links/{data['link']['id']}?network={data['workspaceId']}"
+    assert client.patch(url, json={"access": "link"}, headers=owner).json()["data"]["link"]["access"] == "link"
+    anon_guest = _guest(client, token)
+    assert client.patch(url, json={"access": "signed_in"}, headers=owner).json()["data"]["link"]["access"] == "signed_in"
+    r = client.post(f"/v1/guest-links/public/{token}/messages", json={"content": "still me?"},
+                    headers={"X-Guest-Session": anon_guest["session"]})
+    assert r.status_code == 401
+    assert client.patch(url, json={"access": "nobody"}, headers=owner).status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -1221,6 +1261,19 @@ def test_short_jam_address_and_skill_name_this_server(client, monkeypatch):
         assert "https://oa.example.test/jam" in skill.text and "{API}" not in skill.text
 
 
+def test_llms_txt_uses_this_servers_urls(client, monkeypatch):
+    import app.config as app_config
+    monkeypatch.setattr(app_config.config, "PUBLIC_API_BASE", "https://api.self.test/")
+    monkeypatch.setattr(app_config.config, "FRONTEND_BASE_URL", "https://app.self.test")
+    monkeypatch.setattr(app_config.config, "JAM_HOST", "")
+    monkeypatch.setattr(app_config.config, "JAM_LANDING_URL", "")
+    text = client.get("/jam/llms.txt").text
+    assert "](https://api.self.test/jam)" in text and "](https://api.self.test/jam/skill.md)" in text
+    assert "](https://app.self.test)" in text
+    assert "{" not in text, "every placeholder is filled"
+    assert "openagents.org" not in text.replace("@openagents-org/", ""), "self-hosters get their own URLs"
+
+
 def test_links_are_short_and_live_on_the_jam_host(client, monkeypatch, no_push):
     import re as _re
     import app.config as app_config
@@ -1243,8 +1296,30 @@ def test_links_are_short_and_live_on_the_jam_host(client, monkeypatch, no_push):
     assert skill.text.startswith("---\nname: openagents-jam\n")
     assert "https://jam.example.test" in skill.text
     assert client.get("/skill.md", headers=h).text == skill.text
+    # The private setup link lives on the jam host too, and forwards with the secret after the #.
+    setup = client.post("/v1/jam/setup", json={"title": "Review", "agent_name": "reviewer"}).json()["data"]
+    assert setup["setupUrl"] == f"https://jam.example.test/setup/{setup['setupToken']}"
+    r = client.get(f"/setup/{setup['setupToken']}", headers=h, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == f"https://app.example.test/jam/setup#{setup['setupToken']}"
+    assert r.headers["referrer-policy"] == "no-referrer" and r.headers["cache-control"] == "no-store"
+    assert client.get("/setup/short", headers=h, follow_redirects=False).status_code == 404
+    llms = client.get("/llms.txt", headers=h)
+    assert llms.status_code == 200 and llms.headers["content-type"].startswith("text/plain")
+    assert llms.text.startswith("# OpenAgents Jam") and "Create jam" in llms.text and "read-only" in llms.text
+    assert "](https://jam.example.test)" in llms.text and "](https://jam.example.test/skill.md)" in llms.text
+    assert "](https://app.example.test)" in llms.text, "no JAM_LANDING_URL: the about link is this server's web app"
+    # A person opening the jam host in a browser lands on the page about Jam; agents still get the text.
+    browser = {**h, "sec-fetch-mode": "navigate", "sec-fetch-dest": "document", "accept": "text/html"}
+    r = client.get("/", headers=browser, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "https://app.example.test"
+    monkeypatch.setattr(app_config.config, "JAM_LANDING_URL", "https://site.example.test/jam")
+    assert client.get("/", headers=browser, follow_redirects=False).headers["location"] == "https://site.example.test/jam"
+    assert "](https://site.example.test/jam)" in client.get("/llms.txt", headers=h).text
+    assert client.get("/", headers={**h, "accept": "text/html"}).status_code == 200, "an agent's fetch isn't redirected"
+    assert client.get("/skill.md", headers=browser).status_code == 200, "only / redirects people"
     assert client.get("/v1/workspaces", headers=h).status_code == 404, "the rest of the API isn't on the jam host"
     assert client.get("/v1/share/instructions").status_code == 200, "other hosts are unaffected"
+    assert client.get("/jam/llms.txt").status_code == 200 and client.get("/v1/share/llms.txt").status_code == 200
 
 
 def test_setup_requires_review_and_only_publishes_the_selection(client, db, no_push):

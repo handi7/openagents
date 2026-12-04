@@ -484,7 +484,7 @@ class WorkspaceApi {
    * that was already paired keeps its node id when it redeems a new code, so
    * this — not a new entry in the node list — is how such a pairing shows.
    */
-  async getPairingCodeStatus(code: string): Promise<{ redeemed: boolean; nodeId: string | null; expired: boolean }> {
+  async getPairingCodeStatus(code: string): Promise<{ redeemed: boolean; redeemedAt?: string | null; nodeId: string | null; expired: boolean }> {
     return this.request(`/v1/workspaces/${this.requireWorkspace()}/pairing-codes/${encodeURIComponent(code)}`);
   }
 
@@ -925,6 +925,8 @@ class WorkspaceApi {
     /** Emails of people @mentioned — the backend notifies each of them. */
     mentionedHumans?: string[],
     replyTo?: string,
+    /** Extra event metadata, e.g. `yumi_setup` for a setup choice tapped in a Yumi message. */
+    metadata?: Record<string, unknown>,
   ): Promise<ONMEvent> {
     return this.sendEvent({
       type: 'workspace.message.posted',
@@ -941,6 +943,7 @@ class WorkspaceApi {
         ...(mentionedHumans && mentionedHumans.length > 0 ? { mentioned_humans: mentionedHumans } : {}),
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       },
+      ...(metadata ? { metadata } : {}),
       visibility: 'channel',
     });
   }
@@ -965,6 +968,7 @@ class WorkspaceApi {
     senderId?: string,
     source = 'human:user',
     replyTo?: string,
+    metadata?: Record<string, unknown>,
   ): Promise<ONMEvent> {
     const isAgent = counterpart.startsWith('openagents:');
     return this.sendEvent({
@@ -980,6 +984,7 @@ class WorkspaceApi {
         sender_name: senderName,
       },
       metadata: {
+        ...metadata,
         target_agents: isAgent
           ? [counterpart.replace(/^openagents:/, '')]
           : ['__no_response__'],
@@ -2969,7 +2974,7 @@ class WorkspaceApi {
     return data.link;
   }
 
-  async updateGuestLinkAccess(id: string, access: 'link' | 'invited'): Promise<GuestLink> {
+  async updateGuestLinkAccess(id: string, access: 'link' | 'signed_in' | 'invited'): Promise<GuestLink> {
     const data = await this.request<{ link: GuestLink }>(`/v1/guest-links/${encodeURIComponent(id)}?network=${encodeURIComponent(this.requireWorkspace())}`, {
       method: 'PATCH',
       body: JSON.stringify({ access }),

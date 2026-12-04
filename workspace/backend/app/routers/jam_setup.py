@@ -27,7 +27,7 @@ class SetupDraft(PublishRequest):
     guest_agent_access: Literal["open", "approval", "off"] = "open"
     guests_can_post: bool = True
     guests_can_bring_agents: bool = True
-    access: Literal["link", "invited"] = "link"
+    access: Literal["link", "signed_in", "invited"] = "link"
     files: list[FileName] = Field(default_factory=list, max_length=40)
     title: str = Field(max_length=120)
     owner_name: str | None = Field(default=None, max_length=60)
@@ -51,7 +51,7 @@ class Selection(BaseModel):
     excerpts: list[int] = Field(max_length=40)
     files: list[int] = Field(max_length=40)
     guest_agent_access: Literal["open", "approval", "off"]
-    access: Literal["link", "invited"]
+    access: Literal["link", "signed_in", "invited"]
     invited_emails: list[Email] = Field(default_factory=list, max_length=100)
     guests_can_post: bool
     guests_can_bring_agents: bool
@@ -79,7 +79,7 @@ def create(body: SetupDraft, db: Session = Depends(get_db)):
     draft = body.model_dump(exclude={"workspace_name", "agent_display_name"})
     db.add(JamSetupDraft(key_hash=svc._sha(secret), draft=draft, expires_at=now + timedelta(hours=1)))
     db.commit()
-    return _ok({"setupUrl": f"{svc.frontend_base()}/jam/setup#{secret}", "setupToken": secret})
+    return _ok({"setupUrl": svc.setup_url(secret), "setupToken": secret})
 
 
 def _lookup(db, secret, lock=False):

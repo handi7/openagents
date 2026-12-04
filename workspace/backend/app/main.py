@@ -24,8 +24,8 @@ from app.services.routine_backoff import ROUTINE_STUCK_MS
 # Registers the commit hooks that invalidate cached permission results; it must
 # load before any request can write permission rows.
 import app.services.permission_cache  # noqa: E402,F401
-from app.routers import jam_setup
-from app.routers import guest_links, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
+from app.routers import jam_setup, public_profiles
+from app.routers import guest_links, imported_sessions, live_previews, personal_settings, hub, mcp, oauth, public_shares, web_projects, reactions, agent_services, account, agent_profile, app_version, approvals, auth, local_auth, briefs, browser, cloud_agents, devices, hosted_agents, events, feedback, fetch, files, grants, groups, integrations, invites, issues, knowledge, model_access, network, nodes, notifications, onboarding, read_state, registry, routines, search, shares, sharing, tasks, thread_access, timers, todos, watches, workflows, workspaces
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -445,6 +445,11 @@ async def _timer_loop():
 async def lifespan(app: FastAPI):
     logger.info("LIFESPAN: starting")
 
+    # Local auth needs a stable signing key for issued workspace sessions. A
+    # self-hosted volume persists it across restarts; configured keys always win.
+    from app.services.local_auth import ensure_session_secret
+    ensure_session_secret()
+
     # Align the threadpool with the DB pool. Synchronous handlers and explicitly
     # offloaded DB phases share this limiter. The per-worker connection pool holds
     # pool_size+max_overflow connections (40+8, see app/database.py). If the
@@ -702,8 +707,12 @@ class JamHostMiddleware:
     """On the Jam host (JAM_HOST, e.g. jam.openagents.org) answer only Jam's
     short addresses; the rest of the API doesn't live there.
 
-      /                 -> how an agent starts a jam (the share instructions)
+      /                 -> how an agent starts a jam (the share instructions);
+                           a person opening it in a browser goes to the page
+                           about Jam (JAM_LANDING_URL, else the web app)
       /skills.md        -> the OpenAgents Jam skill (/skill.md is an alias)
+      /llms.txt         -> a short overview for LLMs, linking to the above
+      /setup/<secret>   -> 302 to the private setup page, the secret moved after the #
       /<token>          -> 302 to the guest page in the web app
       /own/<slug>?token -> 302 to the owner page in the web app
     """
@@ -711,7 +720,16 @@ class JamHostMiddleware:
     _ALLOWED = ("/health", "/ready")
     _TOKEN = re.compile(r"^/([A-Za-z0-9_-]{8,64})/?$")
     _OWNER = re.compile(r"^/own/([A-Za-z0-9_-]{1,64})/?$")
-    _REWRITE = {"/": "/jam", "/skills.md": "/jam/skill.md", "/skill.md": "/jam/skill.md"}
+    _SETUP = re.compile(r"^/setup/([A-Za-z0-9_-]{16,128})/?$")
+    _REWRITE = {"/": "/jam", "/skills.md": "/jam/skill.md", "/skill.md": "/jam/skill.md", "/llms.txt": "/jam/llms.txt"}
+
+    @staticmethod
+    def _browser_navigation(scope) -> bool:
+        """A person opening the page in a browser, not an agent fetching it: browsers
+        send Sec-Fetch-Mode: navigate with Sec-Fetch-Dest: document; agents' fetch
+        tools don't, so "read jam.openagents.org" keeps getting the instructions."""
+        h = {k.lower(): v.decode("latin-1").lower() for k, v in scope.get("headers", [])}
+        return h.get(b"sec-fetch-mode", "") == "navigate" and h.get(b"sec-fetch-dest", "") == "document"
 
     def __init__(self, app):
         self.app = app
@@ -728,11 +746,23 @@ class JamHostMiddleware:
             raw = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == b"host"), "")
             if raw.split(":")[0].lower() == host:
                 path = scope.get("path", "") or "/"
+                if path == "/" and self._browser_navigation(scope):
+                    from app.services.guest_links import jam_landing
+                    await self._respond(send, 302, [(b"location", jam_landing().encode("latin-1")),
+                                                    (b"cache-control", b"no-store"), (b"vary", b"sec-fetch-mode, sec-fetch-dest")])
+                    return
                 if path in self._REWRITE:
                     path = self._REWRITE[path]
                     scope = {**scope, "path": path, "raw_path": path.encode()}
                 elif path not in self._ALLOWED:
                     from app.services.guest_links import frontend_base
+                    setup = self._SETUP.match(path)
+                    if setup:
+                        # The web app reads the secret from the fragment, which browsers never send.
+                        target = f"{frontend_base()}/jam/setup#{setup.group(1)}"
+                        await self._respond(send, 302, [(b"location", target.encode("latin-1")),
+                                                        (b"cache-control", b"no-store")])
+                        return
                     owner, guest = self._OWNER.match(path), self._TOKEN.match(path)
                     if owner or guest:
                         query = scope.get("query_string", b"").decode("latin-1")
@@ -786,6 +816,7 @@ app.include_router(mcp.router)
 app.include_router(oauth.router)
 app.include_router(agent_services.router)
 app.include_router(account.router)
+app.include_router(public_profiles.router)
 app.include_router(app_version.router)
 app.include_router(approvals.router)
 app.include_router(sharing.router)
@@ -795,6 +826,8 @@ app.include_router(thread_access.router)
 app.include_router(agent_profile.router)
 app.include_router(briefs.router)
 app.include_router(auth.router)
+app.include_router(local_auth.router)
+app.include_router(local_auth.local_router)
 app.include_router(browser.router)
 app.include_router(cloud_agents.router)
 app.include_router(hosted_agents.router)

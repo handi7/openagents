@@ -16,19 +16,7 @@ import { useOpenAgentsAuth } from '@/lib/openagents-auth-context';
 import { goToCentralLogin, redirectToLogin } from '@/lib/auth-redirects';
 import { roleLabel } from '@/lib/roles';
 import { useT } from '@/lib/i18n';
-
-/** Read the workspace token persisted by the main workspace view (see
- * setWorkspaceCookie in app/[workspaceId]/page.tsx). */
-function readCookieToken(workspaceId: string): string | null {
-  if (typeof document === 'undefined') return null;
-  const raw = document.cookie.split('; ').find((c) => c.startsWith('oa_workspace='));
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(decodeURIComponent(raw.slice('oa_workspace='.length)));
-    if (parsed?.slug === workspaceId && typeof parsed.token === 'string') return parsed.token;
-  } catch { /* malformed cookie */ }
-  return null;
-}
+import { readWorkspaceCookie } from '@/lib/workspace-cookie';
 
 /** A whole-screen message (sign in, no access, failed or still loading). */
 function FullPageState({ children }: { children: React.ReactNode }) {
@@ -43,7 +31,8 @@ function SettingsShell({ workspaceId, children }: { workspaceId: string; childre
   const t = useT();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { user, idToken, loading: authLoading, isOpenAgentsDomain, signIn } = useOpenAgentsAuth();
+  const { user, idToken, loading: authLoading, isOpenAgentsDomain, authMode, signIn } = useOpenAgentsAuth();
+  const loginRequired = isOpenAgentsDomain || authMode === 'local';
 
   const urlToken = searchParams.get('token');
   const query = urlToken ? `?token=${encodeURIComponent(urlToken)}` : '';
@@ -53,7 +42,7 @@ function SettingsShell({ workspaceId, children }: { workspaceId: string; childre
   const [token, setToken] = useState<string | null>(null);
   useEffect(() => {
     if (urlToken) { setToken(urlToken); return; }
-    const fromCookie = readCookieToken(workspaceId);
+    const fromCookie = readWorkspaceCookie(workspaceId)?.token;
     if (fromCookie) { setToken(fromCookie); return; }
     if (authLoading) return;
     if (idToken) {
@@ -79,7 +68,7 @@ function SettingsShell({ workspaceId, children }: { workspaceId: string; childre
   const [error, setError] = useState<'denied' | 'load' | null>(null);
 
   useEffect(() => {
-    if (token === null || authLoading || (isOpenAgentsDomain && (!user || !idToken))) return;
+    if (token === null || authLoading || (loginRequired && (!user || !idToken))) return;
     workspaceApi.configure(workspaceId, token, idToken || undefined);
     let cancelled = false;
     Promise.all([workspaceApi.getWorkspace(), workspaceApi.getMe()])
@@ -96,7 +85,7 @@ function SettingsShell({ workspaceId, children }: { workspaceId: string; childre
         setError(msg.includes('API 401') || msg.includes('API 403') ? 'denied' : 'load');
       });
     return () => { cancelled = true; };
-  }, [token, workspaceId, idToken, authLoading, isOpenAgentsDomain, user, credentialKey]);
+  }, [token, workspaceId, idToken, authLoading, loginRequired, user, credentialKey]);
 
   const refreshWorkspace = useCallback(async () => {
     setWorkspace(await workspaceApi.getWorkspace());
@@ -108,13 +97,13 @@ function SettingsShell({ workspaceId, children }: { workspaceId: string; childre
   }, [workspaceId, workspace, me, token, refreshWorkspace, query, loadedFor, credentialKey]);
 
   useEffect(() => {
-    if (!authLoading && isOpenAgentsDomain && (!user || !idToken)) redirectToLogin();
-  }, [authLoading, isOpenAgentsDomain, user, idToken]);
-  if (authLoading || (isOpenAgentsDomain && (!user || !idToken))) return null;
+    if (!authLoading && loginRequired && (!user || !idToken)) redirectToLogin();
+  }, [authLoading, loginRequired, user, idToken]);
+  if (authLoading || (loginRequired && (!user || !idToken))) return null;
 
   if (error === 'denied') {
     // A signed-out visitor on the hosted domain may simply need to log in.
-    if (isOpenAgentsDomain && !user && !authLoading) {
+    if (loginRequired && !user && !authLoading) {
       return (
         <FullPageState>
           <EmptyHeader>
