@@ -13,9 +13,11 @@ const CENTRAL = 'https://openagents.org';
 
 // NEXT_PUBLIC_INLINE_LOGIN=1 (build-time) makes every host behave like
 // localhost: sign in with the app's own Firebase popup instead of bouncing
-// through openagents.org. Invitation acceptance explicitly uses central login
-// so every account provider is available and its return URL is preserved.
-const INLINE_LOGIN = process.env.NEXT_PUBLIC_INLINE_LOGIN === '1';
+// through openagents.org. Read it at call time so tests and runtime bundles use
+// the same branch consistently.
+function inlineLoginEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_INLINE_LOGIN === '1';
+}
 
 function goToLocalLogin(returnTo?: string): void {
   const target = returnTo ?? window.location.pathname + window.location.search + window.location.hash;
@@ -24,7 +26,7 @@ function goToLocalLogin(returnTo?: string): void {
 }
 
 function isLocalhost(): boolean {
-  if (INLINE_LOGIN) return true;
+  if (inlineLoginEnabled()) return true;
   return typeof window !== 'undefined' && window.location.hostname === 'localhost';
 }
 

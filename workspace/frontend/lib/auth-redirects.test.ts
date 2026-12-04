@@ -47,6 +47,18 @@ it('preserves the exact preview invitation when using central login', () => {
   expect(login.searchParams.get('returnTo')).toBe(href);
 });
 
+it('uses the same-origin Firebase popup for self-hosted invites when inline login is enabled', () => {
+  vi.stubEnv('NEXT_PUBLIC_INLINE_LOGIN', '1');
+  const location = { hostname: 'agents.byhandi.my.id', href: 'https://agents.byhandi.my.id/invite/token-1' };
+  vi.stubGlobal('window', { location });
+  const googleSignIn = vi.fn();
+
+  goToCentralLogin(googleSignIn);
+
+  expect(googleSignIn).toHaveBeenCalledOnce();
+  expect(location.href).toBe('https://agents.byhandi.my.id/invite/token-1');
+});
+
 it('can bypass inline login even on localhost', () => {
   const location = { hostname: 'localhost', href: 'http://localhost:3000/invite/test' };
   vi.stubGlobal('window', { location });
