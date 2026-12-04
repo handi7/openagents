@@ -321,10 +321,10 @@ describe('OpenCodeAdapter on OpenCode 2.x', () => {
 
     const [init] = requests('initialize');
     assert.deepEqual(init.args, ['acp']);
-    assert.equal(init.cwd, workDir);
-    const [created] = requests('session/new');
     // macOS may resolve /var through its /private/var symlink.
-    assert.equal(created.params.cwd, fs.realpathSync(workDir));
+    assert.equal(fs.realpathSync(init.cwd), fs.realpathSync(workDir));
+    const [created] = requests('session/new');
+    assert.equal(fs.realpathSync(created.params.cwd), fs.realpathSync(workDir));
     const mcp = created.params.mcpServers[0];
     assert.equal(mcp.name, 'openagents');
     assert.ok(mcp.args.includes('mcp-server'));
