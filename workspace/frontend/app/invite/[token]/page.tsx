@@ -20,7 +20,7 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
   const { token } = use(params);
   const router = useRouter();
   const t = useT();
-  const { user, idToken, loading: authLoading, signOut } = useOpenAgentsAuth();
+  const { user, idToken, loading: authLoading, signIn, signOut } = useOpenAgentsAuth();
 
   const [peek, setPeek] = useState<InvitePeek | null>(null);
   const [peekError, setPeekError] = useState(false);
@@ -153,10 +153,10 @@ export default function InvitePage({ params }: { params: Promise<{ token: string
         </div>
       ) : (
         <div className="space-y-3">
-          {/* goToCentralLogin round-trips back to this invite URL. */}
+          {/* Hosted deployments use central login; self-hosted uses Google on this origin. */}
           <Button className="w-full" onClick={() => {
             try { sessionStorage.setItem('oa-accept-invite', token); } catch { /* Join button remains available after login. */ }
-            goToCentralLogin(undefined, { forceCentral: true });
+            goToCentralLogin(() => { void signIn(); });
           }}>
             <LogIn className="size-4" />
             {t('invitePage.signInToAccept')}
